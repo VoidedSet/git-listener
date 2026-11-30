@@ -21,6 +21,7 @@ from git_listener.config import (
 from git_listener.git_ops import (
     commit_and_push_file,
     find_repo_root,
+    get_commit_trailer,
     get_local_sha,
     get_remote_sha,
     get_tracking_info,
@@ -226,7 +227,10 @@ class GitListenerTests(unittest.TestCase):
         prompts_path, created = ensure_prompts_file(self.consumer, loaded.commands)
         self.assertTrue(created)
         self.assertEqual(prompts_path.name, PROMPTS_FILE_NAME)
-        self.assertIn("python main.py --dev", prompts_path.read_text(encoding="utf-8"))
+        self.assertEqual(PROMPTS_FILE_NAME, "AGENTS.md")
+        content = prompts_path.read_text(encoding="utf-8")
+        self.assertIn("python main.py --dev", content)
+        self.assertIn("Run-Cmd:", content)
 
         ok, msg = commit_and_push_file(self.consumer, prompts_path, tracking.remote, tracking.branch)
         self.assertTrue(ok, msg)
@@ -234,6 +238,44 @@ class GitListenerTests(unittest.TestCase):
         # Second call should be a no-op
         _, created_again = ensure_prompts_file(self.consumer, loaded.commands)
         self.assertFalse(created_again)
+
+    def test_commit_trailer_run_cmd_overrides_command(self) -> None:
+        marker = self.consumer / "trailer_ran.txt"
+        (self.producer / "app.py").write_text("print('trailer')\n", encoding="utf-8")
+        _git(["add", "app.py"], cwd=self.producer)
+        trailer_cmd = f'"{sys.executable}" -c "open(\'trailer_ran.txt\', \'w\').write(\'from-trailer\')"'
+        _git(
+            ["commit", "-m", f"feat: test trailer\n\nRun-Cmd: {trailer_cmd}"],
+            cwd=self.producer,
+        )
+        _git(["push"], cwd=self.producer)
+
+        tracking = get_tracking_info(self.consumer)
+        pull_res = pull_ff_only(self.consumer, tracking.remote, tracking.branch)
+        self.assertTrue(pull_res.success)
+        self.assertEqual(pull_res.run_cmd, trailer_cmd)
+        self.assertEqual(get_commit_trailer(self.consumer, "Run-Cmd"), trailer_cmd)
+
+        # Verify --once uses the Run-Cmd trailer even when --cmd is different
+        (self.producer / "app.py").write_text("print('trailer2')\n", encoding="utf-8")
+        _git(["add", "app.py"], cwd=self.producer)
+        _git(
+            ["commit", "-m", f"feat: test trailer 2\n\nRun-Cmd: {trailer_cmd}"],
+            cwd=self.producer,
+        )
+        _git(["push"], cwd=self.producer)
+
+        import os
+
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.consumer)
+            code = cli_main(["--once", "--cmd", "echo should-not-run"])
+            self.assertEqual(code, 0)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "from-trailer")
+        finally:
+            os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

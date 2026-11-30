@@ -51,13 +51,23 @@ class KeyReader:
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
                 if ch in ("\x00", "\xe0"):
-                    ext = msvcrt.getwch() if msvcrt.kbhit() else ""
+                    # Extended key always delivers a second scan-code char immediately.
+                    ext = msvcrt.getwch()
                     if ext == "H":
                         return "up"
                     if ext == "P":
                         return "down"
                     return None
                 if ch == "\x1b":
+                    if msvcrt.kbhit():
+                        seq = msvcrt.getwch()
+                        if seq in ("[", "O") and msvcrt.kbhit():
+                            code = msvcrt.getwch()
+                            if code == "A":
+                                return "up"
+                            if code == "B":
+                                return "down"
+                        return None
                     return "esc"
                 return ch.lower()
             return None
@@ -184,7 +194,7 @@ class MonitorUI:
         left.append(f"{s.last_pull_at}", style="white")
         if s.last_commit_summary and s.last_commit_summary != "-":
             marquee_width = max(22, (self.console.size.width // 2) - 24)
-            sliding = marquee_text(s.last_commit_summary, marquee_width, self._tick, speed=2)
+            sliding = marquee_text(s.last_commit_summary, marquee_width, self._tick, speed=4)
             left.append(f"  ({sliding})", style="dim")
 
         right = Table.grid(padding=(0, 1))
@@ -262,7 +272,7 @@ class MonitorUI:
                 lines.append(row)
 
         hint = Text()
-        hint.append("\n[↑/↓]", style="bold cyan")
+        hint.append("\n[↑/↓ or w/s]", style="bold cyan")
         hint.append(" Navigate   ", style="dim")
         hint.append("[Enter]", style="bold green")
         hint.append(f" {confirm_label}   ", style="dim")

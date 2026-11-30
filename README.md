@@ -65,13 +65,25 @@ On the first run in a repository, `git-listener` walks you through a quick setup
 ### TUI Keyboard Shortcuts
 
 - `r` — Check remote immediately
-- `b` — Switch remote branch to pull from (`↑/↓` to navigate, `Enter` to switch, `Esc` to cancel)
-- `m` — Switch active command from your configured `commands` list (`↑/↓` + `Enter`)
+- `b` — Switch remote branch to pull from (`↑/↓` or `w/s` to navigate, `Enter` to switch, `Esc` to cancel)
+- `m` — Switch active command from your configured `commands` list (`↑/↓` or `w/s` + `Enter`)
 - `k` — Stop the currently running task
 - `c` — Clear the log panel
 - `q` — Gracefully stop any active task and quit
 - `y` / `Enter` — Approve disbanding the active task when a new push arrives
 - `n` — Decline restart and keep the current task running
+
+### Commit Trailer Overrides (`Run-Cmd:`) & `AGENTS.md`
+
+When a pulled commit includes a `Run-Cmd:` trailer in its commit message, `git-listener` automatically runs that command for the commit without needing `.toml` changes:
+
+```text
+feat: add new worker mode
+
+Run-Cmd: python main.py --worker
+```
+
+During initial setup, `git-listener` can also create and push `AGENTS.md` once so AI coding assistants know the `Run-Cmd:` convention and your repository's available commands.
 
 ---
 

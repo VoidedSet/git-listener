@@ -29,6 +29,7 @@ class PullResult:
     old_sha: str
     new_sha: str
     commit_summary: str = ""
+    run_cmd: str | None = None
 
 
 def _run_git(
@@ -139,6 +140,22 @@ def get_commit_summary(repo_root: Path, sha: str = "HEAD") -> str:
     return sha[:7]
 
 
+def get_commit_trailer(
+    repo_root: Path,
+    key: str = "Run-Cmd",
+    sha: str = "HEAD",
+) -> str | None:
+    """Return the last value for git commit trailer `key` on `sha`, or None."""
+    result = _run_git(
+        ["log", "-1", f"--format=%(trailers:key={key},valueonly)", sha],
+        cwd=repo_root,
+    )
+    if result.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
+    return lines[-1] if lines else None
+
+
 def pull_ff_only(repo_root: Path, remote: str, branch: str) -> PullResult:
     """Safely fast-forward pull from `remote/branch` without overwriting local work."""
     old_sha = get_local_sha(repo_root)
@@ -154,6 +171,7 @@ def pull_ff_only(repo_root: Path, remote: str, branch: str) -> PullResult:
 
     new_sha = get_local_sha(repo_root)
     summary = get_commit_summary(repo_root, new_sha)
+    run_cmd = get_commit_trailer(repo_root, "Run-Cmd", new_sha)
     out = result.stdout.strip() or "Already up to date."
     return PullResult(
         success=True,
@@ -161,6 +179,7 @@ def pull_ff_only(repo_root: Path, remote: str, branch: str) -> PullResult:
         old_sha=old_sha,
         new_sha=new_sha,
         commit_summary=summary,
+        run_cmd=run_cmd,
     )
 
 
@@ -213,7 +232,7 @@ def commit_and_push_file(
     file_path: Path,
     remote: str,
     branch: str,
-    message: str = "chore: add git-listener AI command prompts",
+    message: str = "chore: add AGENTS.md for git-listener",
 ) -> tuple[bool, str]:
     """Stage `file_path`, commit if changed, and push to `remote/branch`."""
     rel = file_path.resolve().relative_to(repo_root.resolve())

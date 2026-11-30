@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 from rich.console import Console
 from rich.prompt import Confirm
@@ -182,10 +184,13 @@ def _run_once(
         return 1
 
     console.print(f"[green]✓ Pull successful:[/green] {pull_res.commit_summary}")
-    if config.command:
+    effective_cmd = pull_res.run_cmd or config.command
+    if pull_res.run_cmd:
+        console.print(f"[magenta]★ Commit trailer Run-Cmd:[/magenta] {pull_res.run_cmd}")
+    if effective_cmd:
         cwd = resolve_cwd(tracking.repo_root, config.cwd)
-        console.print(f"[cyan]▶ Running:[/cyan] {config.command} [dim](in {cwd})[/dim]")
-        proc = ManagedProcess(config.command, cwd)
+        console.print(f"[cyan]▶ Running:[/cyan] {effective_cmd} [dim](in {cwd})[/dim]")
+        proc = ManagedProcess(effective_cmd, cwd)
         try:
             while proc.is_running():
                 for line in proc.drain_output():
@@ -211,17 +216,13 @@ def _stop_active_proc(ui: MonitorUI, active_proc: ManagedProcess | None) -> None
     ui.state.active_pid = None
 
 
-def _pull_and_start(
+def _apply_pull_and_start(
     ui: MonitorUI,
-    tracking: TrackingInfo,
     config: ListenerConfig,
     cmd_cwd: Path,
+    pull_res: Any,
 ) -> ManagedProcess | None:
-    ui.state.phase = "pulling"
-    ui.state.status_detail = f"Pulling from {tracking.remote}/{tracking.branch}..."
-    ui.refresh()
-
-    pull_res = pull_ff_only(tracking.repo_root, tracking.remote, tracking.branch)
+    """Apply a completed `PullResult` to the UI and start the effective command."""
     if not pull_res.success:
         ui.state.phase = "error"
         ui.state.status_detail = "Pull failed (local changes or diverged)"
@@ -234,13 +235,18 @@ def _pull_and_start(
     ui.state.last_commit_summary = pull_res.commit_summary
     ui.add_event(f"✓ Pull successful ({pull_res.commit_summary})", style="bold green")
 
-    if not config.command:
+    effective_cmd = pull_res.run_cmd or config.command
+    if pull_res.run_cmd:
+        ui.add_event(f"★ Commit trailer Run-Cmd: {pull_res.run_cmd}", style="bold magenta")
+    ui.state.command = effective_cmd
+
+    if not effective_cmd:
         ui.state.phase = "listening"
         return None
 
-    ui.add_event(f"▶ Running: {config.command}  [in {cmd_cwd}]", style="bold cyan")
+    ui.add_event(f"▶ Running: {effective_cmd}  [in {cmd_cwd}]", style="bold cyan")
     try:
-        proc = ManagedProcess(config.command, cmd_cwd)
+        proc = ManagedProcess(effective_cmd, cmd_cwd)
         ui.state.active_pid = proc.pid
         ui.state.phase = "running"
         ui.state.status_detail = f"Running PID {proc.pid}"
@@ -284,9 +290,20 @@ def _run_monitor(
     active_proc: ManagedProcess | None = None
     snoozed_sha: str | None = None
     next_check_at = time.monotonic()  # Check immediately on start
+    pending_op: tuple[str, Future[Any]] | None = None
+    pending_switch_branch: str = ""
+
+    def _submit_pull() -> None:
+        nonlocal pending_op
+        state.phase = "pulling"
+        state.status_detail = f"Pulling from {tracking.remote}/{tracking.branch}..."
+        pending_op = (
+            "pull",
+            executor.submit(pull_ff_only, tracking.repo_root, tracking.remote, tracking.branch),
+        )
 
     try:
-        with ui.start(), KeyReader() as keys:
+        with ThreadPoolExecutor(max_workers=1) as executor, ui.start(), KeyReader() as keys:
             while True:
                 # 1. Stream any new output from active process
                 if active_proc is not None:
@@ -300,13 +317,81 @@ def _run_monitor(
                         state.active_pid = None
                         snoozed_sha = None
 
-                        # If we were waiting for approval and the task finished naturally, pull now
                         if state.phase == "approval":
                             state.pending_remote_sha = None
-                            active_proc = _pull_and_start(ui, tracking, config, cmd_cwd)
-                            next_check_at = time.monotonic() + config.interval
+                            _submit_pull()
                         elif state.phase == "running":
                             state.phase = "listening"
+
+                # 1b. Collect completed background git operation without blocking TUI
+                if pending_op is not None and pending_op[1].done():
+                    op_name, fut = pending_op
+                    pending_op = None
+                    try:
+                        res = fut.result()
+                    except GitError as exc:
+                        state.phase = "error"
+                        state.status_detail = f"{op_name.capitalize()} failed"
+                        ui.add_event(f"⚠ Git error ({op_name}): {exc}", style="yellow")
+                        next_check_at = time.monotonic() + config.interval
+                    else:
+                        if op_name == "check":
+                            remote_sha = res
+                            if remote_sha:
+                                state.remote_sha = remote_sha
+                            if (
+                                remote_sha
+                                and remote_sha != state.local_sha
+                                and remote_sha != snoozed_sha
+                            ):
+                                ui.add_event(
+                                    f"★ Remote push detected: {state.local_sha[:7]} → {remote_sha[:7]}",
+                                    style="bold magenta",
+                                )
+                                if active_proc is not None and active_proc.is_running():
+                                    if config.auto_restart:
+                                        ui.add_event(
+                                            f"Auto-restart enabled: disbanding PID {active_proc.pid}...",
+                                            style="yellow",
+                                        )
+                                        ui.refresh()
+                                        _stop_active_proc(ui, active_proc)
+                                        active_proc = None
+                                        _submit_pull()
+                                    else:
+                                        state.phase = "approval"
+                                        state.pending_remote_sha = remote_sha
+                                        state.status_detail = "Awaiting user approval [Y/n]"
+                                else:
+                                    _submit_pull()
+                            else:
+                                state.phase = "running" if active_proc is not None else "listening"
+                                next_check_at = time.monotonic() + config.interval
+                        elif op_name == "pull":
+                            active_proc = _apply_pull_and_start(ui, config, cmd_cwd, res)
+                            next_check_at = time.monotonic() + config.interval
+                        elif op_name == "branches":
+                            state.available_branches = res
+                            state.selected_branch_idx = (
+                                res.index(tracking.branch) if tracking.branch in res else 0
+                            )
+                            state.phase = "branch_select"
+                            state.status_detail = "Select a branch"
+                        elif op_name == "switch":
+                            if res.success:
+                                tracking = TrackingInfo(
+                                    repo_root=tracking.repo_root,
+                                    remote=tracking.remote,
+                                    branch=pending_switch_branch,
+                                )
+                                state.branch = pending_switch_branch
+                                snoozed_sha = None
+                                config.branch = pending_switch_branch
+                                cfg_file = find_config_path(tracking.repo_root)
+                                if cfg_file is not None:
+                                    save_config(tracking.repo_root, config, path=cfg_file)
+                            active_proc = _apply_pull_and_start(ui, config, cmd_cwd, res)
+                            next_check_at = time.monotonic() + config.interval
 
                 # 2. Handle keyboard input
                 key = keys.read_key()
@@ -314,7 +399,7 @@ def _run_monitor(
                     if active_proc is not None and active_proc.is_running():
                         ui.add_event("Stopping active task before exit...", style="yellow")
                         ui.refresh()
-                        active_proc.stop_gracefully()
+                        _stop_active_proc(ui, active_proc)
                     break
                 elif key == "c":
                     state.logs.clear()
@@ -326,10 +411,18 @@ def _run_monitor(
                     active_proc = None
                     state.phase = "listening"
                     ui.add_event("Task stopped by user.", style="yellow")
-                elif key == "r" and state.phase not in ("approval", "branch_select", "cmd_select"):
+                elif (
+                    key == "r"
+                    and pending_op is None
+                    and state.phase not in ("approval", "branch_select", "cmd_select")
+                ):
                     snoozed_sha = None
                     next_check_at = time.monotonic()
-                elif key == "m" and state.phase not in ("approval", "branch_select", "cmd_select"):
+                elif (
+                    key == "m"
+                    and pending_op is None
+                    and state.phase not in ("approval", "branch_select", "cmd_select")
+                ):
                     cmds = config.commands or ([config.command] if config.command else [])
                     state.available_commands = cmds
                     state.selected_cmd_idx = (
@@ -337,31 +430,24 @@ def _run_monitor(
                     )
                     state.phase = "cmd_select"
                     state.status_detail = "Select active command"
-                    continue
-                elif key == "b" and state.phase not in ("approval", "branch_select", "cmd_select"):
+                elif (
+                    key == "b"
+                    and pending_op is None
+                    and state.phase not in ("approval", "branch_select", "cmd_select")
+                ):
                     state.phase = "checking"
                     state.status_detail = f"Fetching branches from {tracking.remote}..."
-                    ui.refresh()
-                    try:
-                        branches = list_remote_branches(tracking.repo_root, tracking.remote)
-                        state.available_branches = branches
-                        state.selected_branch_idx = (
-                            branches.index(tracking.branch) if tracking.branch in branches else 0
-                        )
-                        state.phase = "branch_select"
-                        state.status_detail = "Select a branch"
-                    except GitError as exc:
-                        state.phase = "error"
-                        state.status_detail = "Branch list failed"
-                        ui.add_event(f"⚠ Failed to list branches: {exc}", style="yellow")
-                    continue
+                    pending_op = (
+                        "branches",
+                        executor.submit(list_remote_branches, tracking.repo_root, tracking.remote),
+                    )
 
                 # 2b. Handle branch selection modal
-                if state.phase == "branch_select":
+                elif state.phase == "branch_select":
                     total_b = len(state.available_branches)
-                    if key == "up" and total_b > 0:
+                    if key in ("up", "w") and total_b > 0:
                         state.selected_branch_idx = (state.selected_branch_idx - 1) % total_b
-                    elif key == "down" and total_b > 0:
+                    elif key in ("down", "s") and total_b > 0:
                         state.selected_branch_idx = (state.selected_branch_idx + 1) % total_b
                     elif key in ("esc", "b"):
                         state.phase = "running" if active_proc else "listening"
@@ -380,54 +466,25 @@ def _run_monitor(
                                 _stop_active_proc(ui, active_proc)
                                 active_proc = None
 
+                            pending_switch_branch = target_branch
                             state.phase = "pulling"
                             state.status_detail = f"Switching to {tracking.remote}/{target_branch}..."
-                            ui.refresh()
-                            sw_res = switch_branch(tracking.repo_root, tracking.remote, target_branch)
-                            if not sw_res.success:
-                                state.phase = "error"
-                                state.status_detail = "Branch switch failed"
-                                ui.add_event(f"✗ Branch switch failed: {sw_res.message}", style="bold red")
-                            else:
-                                tracking = TrackingInfo(
-                                    repo_root=tracking.repo_root,
-                                    remote=tracking.remote,
-                                    branch=target_branch,
-                                )
-                                state.branch = target_branch
-                                state.local_sha = sw_res.new_sha
-                                state.remote_sha = sw_res.new_sha
-                                state.last_pull_at = datetime.now().strftime("%H:%M:%S")
-                                state.last_commit_summary = sw_res.commit_summary
-                                snoozed_sha = None
-                                config.branch = target_branch
-                                cfg_file = find_config_path(tracking.repo_root)
-                                if cfg_file is not None:
-                                    save_config(tracking.repo_root, config, path=cfg_file)
-                                ui.add_event(
-                                    f"✓ Switched to {tracking.remote}/{target_branch} ({sw_res.commit_summary})",
-                                    style="bold green",
-                                )
-                                if config.command:
-                                    ui.add_event(f"▶ Running: {config.command}  [in {cmd_cwd}]", style="bold cyan")
-                                    try:
-                                        active_proc = ManagedProcess(config.command, cmd_cwd)
-                                        state.active_pid = active_proc.pid
-                                        state.phase = "running"
-                                        state.status_detail = f"Running PID {active_proc.pid}"
-                                    except OSError as exc:
-                                        ui.add_event(f"✗ Failed to start command: {exc}", style="bold red")
-                                        state.phase = "error"
-                                else:
-                                    state.phase = "listening"
-                            next_check_at = time.monotonic() + config.interval
+                            pending_op = (
+                                "switch",
+                                executor.submit(
+                                    switch_branch,
+                                    tracking.repo_root,
+                                    tracking.remote,
+                                    target_branch,
+                                ),
+                            )
 
                 # 2c. Handle command selection modal
-                if state.phase == "cmd_select":
+                elif state.phase == "cmd_select":
                     total_c = len(state.available_commands)
-                    if key == "up" and total_c > 0:
+                    if key in ("up", "w") and total_c > 0:
                         state.selected_cmd_idx = (state.selected_cmd_idx - 1) % total_c
-                    elif key == "down" and total_c > 0:
+                    elif key in ("down", "s") and total_c > 0:
                         state.selected_cmd_idx = (state.selected_cmd_idx + 1) % total_c
                     elif key in ("esc", "m"):
                         state.phase = "running" if active_proc else "listening"
@@ -443,7 +500,7 @@ def _run_monitor(
                         ui.add_event(f"✓ Active command set to: {chosen_cmd}", style="bold green")
 
                 # 3. Handle approval state if active process & new push detected
-                if state.phase == "approval":
+                elif state.phase == "approval":
                     if key in ("y", "\r", "\n"):
                         if active_proc is not None and active_proc.is_running():
                             ui.add_event(
@@ -455,8 +512,7 @@ def _run_monitor(
                             active_proc = None
                         state.pending_remote_sha = None
                         snoozed_sha = None
-                        active_proc = _pull_and_start(ui, tracking, config, cmd_cwd)
-                        next_check_at = time.monotonic() + config.interval
+                        _submit_pull()
                     elif key == "n":
                         snoozed_sha = state.pending_remote_sha
                         state.pending_remote_sha = None
@@ -467,57 +523,27 @@ def _run_monitor(
                         )
                         next_check_at = time.monotonic() + config.interval
 
-                # 4. Periodic remote poll
+                # 4. Periodic remote poll (non-blocking)
                 now = time.monotonic()
-                if state.phase not in ("approval", "branch_select", "cmd_select") and now >= next_check_at:
-                    prev_phase = "running" if active_proc is not None else "listening"
+                if (
+                    pending_op is None
+                    and state.phase not in ("approval", "branch_select", "cmd_select")
+                    and now >= next_check_at
+                ):
                     state.phase = "checking"
                     state.status_detail = f"Querying {tracking.remote}/{tracking.branch}..."
-                    ui.refresh()
-
-                    try:
-                        remote_sha = get_remote_sha(
+                    pending_op = (
+                        "check",
+                        executor.submit(
+                            get_remote_sha,
                             tracking.repo_root,
                             tracking.remote,
                             tracking.branch,
-                        )
-                        if remote_sha:
-                            state.remote_sha = remote_sha
-                        if remote_sha and remote_sha != state.local_sha and remote_sha != snoozed_sha:
-                            ui.add_event(
-                                f"★ Remote push detected: {state.local_sha[:7]} → {remote_sha[:7]}",
-                                style="bold magenta",
-                            )
-                            if active_proc is not None and active_proc.is_running():
-                                if config.auto_restart:
-                                    ui.add_event(
-                                        f"Auto-restart enabled: disbanding PID {active_proc.pid}...",
-                                        style="yellow",
-                                    )
-                                    ui.refresh()
-                                    active_proc.stop_gracefully()
-                                    for line in active_proc.drain_output():
-                                        ui.add_cmd_output(line)
-                                    active_proc = None
-                                    state.active_pid = None
-                                    active_proc = _pull_and_start(ui, tracking, config, cmd_cwd)
-                                else:
-                                    state.phase = "approval"
-                                    state.pending_remote_sha = remote_sha
-                                    state.status_detail = "Awaiting user approval [Y/n]"
-                            else:
-                                active_proc = _pull_and_start(ui, tracking, config, cmd_cwd)
-                        else:
-                            state.phase = prev_phase
-                    except GitError as exc:
-                        state.phase = "error"
-                        state.status_detail = "Remote check failed"
-                        ui.add_event(f"⚠ Remote check error: {exc}", style="yellow")
-
-                    next_check_at = time.monotonic() + config.interval
+                        ),
+                    )
 
                 # 5. Update countdown detail
-                if state.phase in ("listening", "running", "error"):
+                if state.phase in ("listening", "running", "error") and pending_op is None:
                     remaining = max(0, int(next_check_at - time.monotonic()))
                     if active_proc is not None and active_proc.is_running():
                         state.status_detail = f"PID {active_proc.pid}  |  next check in {remaining}s"
@@ -525,7 +551,7 @@ def _run_monitor(
                         state.status_detail = f"Next check in {remaining}s"
 
                 ui.refresh()
-                time.sleep(0.1)
+                time.sleep(0.05)
     except KeyboardInterrupt:
         if active_proc is not None and active_proc.is_running():
             active_proc.stop_gracefully()

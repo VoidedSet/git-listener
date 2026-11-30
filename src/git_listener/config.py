@@ -13,7 +13,7 @@ from rich.prompt import Confirm, IntPrompt, Prompt
 
 ROOT_CONFIG_NAME = ".git-listener.toml"
 GIT_DIR_CONFIG_REL = Path(".git") / "git-listener.toml"
-PROMPTS_FILE_NAME = "GIT_LISTENER_PROMPTS.md"
+PROMPTS_FILE_NAME = "AGENTS.md"
 
 
 @dataclass(slots=True)
@@ -123,16 +123,30 @@ def save_config(
 
 
 def build_prompts_markdown(repo_name: str, commands: list[str], cwd: str = ".") -> str:
-    """Generate a markdown guide with AI prompts for committers."""
+    """Generate an `AGENTS.md` guide with `Run-Cmd:` commit trailer instructions."""
     cmd_bullets = (
         "\n".join(f"{i}. `{c}`" for i, c in enumerate(commands, start=1))
         if commands
         else "1. `(add your build/run commands here)`"
     )
-    return f"""# AI Committer Prompts for `{repo_name}`
+    example_cmd = commands[0] if commands else "python main.py"
+    return f"""# AGENTS.md — `{repo_name}`
 
-This repository is watched by **git-listener** (running commands in `{cwd}`).
-Committers can paste these prompts into their AI coding assistant so every commit uses the right build/run command.
+This repository is monitored by **git-listener** (working directory: `{cwd}`).
+
+## Commit Trailer Convention (`Run-Cmd:`)
+
+When committing changes, add a `Run-Cmd:` git trailer at the end of the commit message (separated by a blank line) specifying the exact command `git-listener` should run to test or execute that commit.
+
+Example commit message:
+
+```text
+feat: update server config
+
+Run-Cmd: {example_cmd}
+```
+
+If no `Run-Cmd:` trailer is present, `git-listener` falls back to its currently toggled command.
 
 ## Available Run & Build Commands
 
@@ -140,16 +154,12 @@ Committers can paste these prompts into their AI coding assistant so every commi
 
 ---
 
-## Prompt 1 — Pick & Verify the Right Build/Run Command Before Pushing
+## Prompts for AI Coding Assistants
 
-> I am about to commit and push changes to `{repo_name}`.
-> Look at the files I modified and choose the most appropriate command from the list above (in `GIT_LISTENER_PROMPTS.md`).
-> Run that command in `{cwd}` to verify there are no errors, and include the exact command you verified in my commit message summary.
-
-## Prompt 2 — Add a New Run Mode or Update `git-listener` Commands
-
-> I added a new way to run or build `{repo_name}`: `<describe new command or flags>`.
-> Update `GIT_LISTENER_PROMPTS.md` (and `.git-listener.toml` if present) to include this new command in the `commands` list without removing existing ones.
+- **Verify & Commit with `Run-Cmd:`**:
+  > Check the files I modified in `{repo_name}`, pick the most appropriate command from `AGENTS.md` (or construct the exact command needed), run it in `{cwd}` to verify, and include `Run-Cmd: <command>` as a git trailer at the bottom of the commit message.
+- **Register a New Command**:
+  > Add the new command `<command>` to the "Available Run & Build Commands" list in `AGENTS.md` so future commits and `git-listener` users can use it.
 """
 
 
@@ -158,7 +168,7 @@ def ensure_prompts_file(
     commands: list[str],
     cwd: str = ".",
 ) -> tuple[Path, bool]:
-    """Create `GIT_LISTENER_PROMPTS.md` once if missing; returns `(path, created)`."""
+    """Create `AGENTS.md` once if missing; returns `(path, created)`."""
     target = repo_root / PROMPTS_FILE_NAME
     if target.exists():
         return target, False
