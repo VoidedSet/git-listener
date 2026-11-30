@@ -31,6 +31,7 @@ from git_listener.git_ops import (
     commit_and_push_file,
     find_repo_root,
     get_commit_summary,
+    get_commit_trailer,
     get_local_sha,
     get_remote_sha,
     get_tracking_info,
@@ -216,6 +217,31 @@ def _stop_active_proc(ui: MonitorUI, active_proc: ManagedProcess | None) -> None
     ui.state.active_pid = None
 
 
+def _start_command(
+    ui: MonitorUI,
+    effective_cmd: str,
+    cmd_cwd: Path,
+) -> ManagedProcess | None:
+    """Spawn `effective_cmd` in `cmd_cwd` and update TUI state."""
+    ui.state.command = effective_cmd
+    if not effective_cmd:
+        ui.state.phase = "listening"
+        return None
+
+    ui.add_event(f"▶ Running: {effective_cmd}  [in {cmd_cwd}]", style="bold cyan")
+    try:
+        proc = ManagedProcess(effective_cmd, cmd_cwd)
+        ui.state.active_pid = proc.pid
+        ui.state.phase = "running"
+        ui.state.status_detail = f"Running PID {proc.pid}"
+        return proc
+    except OSError as exc:
+        ui.add_event(f"✗ Failed to start command: {exc}", style="bold red")
+        ui.state.phase = "error"
+        ui.state.status_detail = "Command start failed"
+        return None
+
+
 def _apply_pull_and_start(
     ui: MonitorUI,
     config: ListenerConfig,
@@ -238,24 +264,7 @@ def _apply_pull_and_start(
     effective_cmd = pull_res.run_cmd or config.command
     if pull_res.run_cmd:
         ui.add_event(f"★ Commit trailer Run-Cmd: {pull_res.run_cmd}", style="bold magenta")
-    ui.state.command = effective_cmd
-
-    if not effective_cmd:
-        ui.state.phase = "listening"
-        return None
-
-    ui.add_event(f"▶ Running: {effective_cmd}  [in {cmd_cwd}]", style="bold cyan")
-    try:
-        proc = ManagedProcess(effective_cmd, cmd_cwd)
-        ui.state.active_pid = proc.pid
-        ui.state.phase = "running"
-        ui.state.status_detail = f"Running PID {proc.pid}"
-        return proc
-    except OSError as exc:
-        ui.add_event(f"✗ Failed to start command: {exc}", style="bold red")
-        ui.state.phase = "error"
-        ui.state.status_detail = "Command start failed"
-        return None
+    return _start_command(ui, effective_cmd, cmd_cwd)
 
 
 def _run_monitor(
@@ -292,6 +301,7 @@ def _run_monitor(
     next_check_at = time.monotonic()  # Check immediately on start
     pending_op: tuple[str, Future[Any]] | None = None
     pending_switch_branch: str = ""
+    manual_refresh_run = False
 
     def _submit_pull() -> None:
         nonlocal pending_op
@@ -336,6 +346,8 @@ def _run_monitor(
                         next_check_at = time.monotonic() + config.interval
                     else:
                         if op_name == "check":
+                            was_manual = manual_refresh_run
+                            manual_refresh_run = False
                             remote_sha = res
                             if remote_sha:
                                 state.remote_sha = remote_sha
@@ -349,9 +361,9 @@ def _run_monitor(
                                     style="bold magenta",
                                 )
                                 if active_proc is not None and active_proc.is_running():
-                                    if config.auto_restart:
+                                    if config.auto_restart or was_manual:
                                         ui.add_event(
-                                            f"Auto-restart enabled: disbanding PID {active_proc.pid}...",
+                                            f"Disbanding PID {active_proc.pid} before pull...",
                                             style="yellow",
                                         )
                                         ui.refresh()
@@ -364,6 +376,27 @@ def _run_monitor(
                                         state.status_detail = "Awaiting user approval [Y/n]"
                                 else:
                                     _submit_pull()
+                            elif was_manual:
+                                ui.add_event("↻ Up to date — running command...", style="cyan")
+                                if active_proc is not None and active_proc.is_running():
+                                    ui.add_event(
+                                        f"Stopping active task (PID {active_proc.pid}) for re-run...",
+                                        style="yellow",
+                                    )
+                                    ui.refresh()
+                                    _stop_active_proc(ui, active_proc)
+                                    active_proc = None
+                                trailer_cmd = get_commit_trailer(
+                                    tracking.repo_root, "Run-Cmd", state.local_sha
+                                )
+                                effective_cmd = trailer_cmd or config.command
+                                if trailer_cmd:
+                                    ui.add_event(
+                                        f"★ Commit trailer Run-Cmd: {trailer_cmd}",
+                                        style="bold magenta",
+                                    )
+                                active_proc = _start_command(ui, effective_cmd, cmd_cwd)
+                                next_check_at = time.monotonic() + config.interval
                             else:
                                 state.phase = "running" if active_proc is not None else "listening"
                                 next_check_at = time.monotonic() + config.interval
@@ -416,6 +449,7 @@ def _run_monitor(
                     and pending_op is None
                     and state.phase not in ("approval", "branch_select", "cmd_select")
                 ):
+                    manual_refresh_run = True
                     snoozed_sha = None
                     next_check_at = time.monotonic()
                 elif (

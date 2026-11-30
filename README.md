@@ -64,7 +64,7 @@ On the first run in a repository, `git-listener` walks you through a quick setup
 
 ### TUI Keyboard Shortcuts
 
-- `r` — Check remote immediately
+- `r` — Refresh remote (pull if behind) and run the active command immediately
 - `b` — Switch remote branch to pull from (`↑/↓` or `w/s` to navigate, `Enter` to switch, `Esc` to cancel)
 - `m` — Switch active command from your configured `commands` list (`↑/↓` or `w/s` + `Enter`)
 - `k` — Stop the currently running task

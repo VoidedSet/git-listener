@@ -305,7 +305,7 @@ class MonitorUI:
     def _build_footer(self) -> Text:
         footer = Text()
         footer.append(" [r]", style="bold cyan")
-        footer.append(" Check   ", style="dim")
+        footer.append(" Refresh & Run   ", style="dim")
         footer.append("[b]", style="bold magenta")
         footer.append(" Branch   ", style="dim")
         footer.append("[m]", style="bold green")
