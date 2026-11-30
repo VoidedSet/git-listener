@@ -162,3 +162,47 @@ def pull_ff_only(repo_root: Path, remote: str, branch: str) -> PullResult:
         new_sha=new_sha,
         commit_summary=summary,
     )
+
+
+def list_remote_branches(repo_root: Path, remote: str) -> list[str]:
+    """Return sorted branch names available on `remote`."""
+    result = _run_git(["ls-remote", "--heads", remote], cwd=repo_root, timeout=20.0)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"Failed to list branches on '{remote}'."
+        raise GitError(detail)
+
+    branches: list[str] = []
+    prefix = "refs/heads/"
+    for line in result.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1].startswith(prefix):
+            branches.append(parts[1][len(prefix) :])
+    return sorted(set(branches))
+
+
+def switch_branch(repo_root: Path, remote: str, branch: str) -> PullResult:
+    """Switch to `branch` (creating a tracking branch if needed) and fast-forward pull."""
+    old_sha = get_local_sha(repo_root)
+
+    fetch_res = _run_git(["fetch", remote, branch], cwd=repo_root, timeout=60.0)
+    if fetch_res.returncode != 0:
+        err = fetch_res.stderr.strip() or f"Failed to fetch {remote}/{branch}."
+        return PullResult(success=False, message=err, old_sha=old_sha, new_sha=old_sha)
+
+    has_local = _run_git(
+        ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+        cwd=repo_root,
+    )
+    if has_local.returncode == 0:
+        co_res = _run_git(["checkout", branch], cwd=repo_root)
+    else:
+        co_res = _run_git(
+            ["checkout", "-b", branch, f"{remote}/{branch}"],
+            cwd=repo_root,
+        )
+
+    if co_res.returncode != 0:
+        err = co_res.stderr.strip() or co_res.stdout.strip() or f"Failed to checkout '{branch}'."
+        return PullResult(success=False, message=err, old_sha=old_sha, new_sha=old_sha)
+
+    return pull_ff_only(repo_root, remote, branch)

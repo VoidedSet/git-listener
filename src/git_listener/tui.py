@@ -44,17 +44,21 @@ class KeyReader:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._old_settings)
 
     def read_key(self) -> str | None:
-        """Return a single lowercase character if pressed, otherwise None."""
+        """Return a normalized key name or single lowercase character, or None."""
         if IS_WINDOWS:
             import msvcrt
 
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
                 if ch in ("\x00", "\xe0"):
-                    # Discard extended key second byte
-                    if msvcrt.kbhit():
-                        msvcrt.getwch()
+                    ext = msvcrt.getwch() if msvcrt.kbhit() else ""
+                    if ext == "H":
+                        return "up"
+                    if ext == "P":
+                        return "down"
                     return None
+                if ch == "\x1b":
+                    return "esc"
                 return ch.lower()
             return None
 
@@ -63,10 +67,21 @@ class KeyReader:
         import select
 
         ready, _, _ = select.select([sys.stdin], [], [], 0)
-        if ready:
-            ch = sys.stdin.read(1)
-            return ch.lower() if ch else None
-        return None
+        if not ready:
+            return None
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            # Check for ANSI arrow escape sequence
+            if select.select([sys.stdin], [], [], 0.01)[0]:
+                seq = sys.stdin.read(1)
+                if seq == "[" and select.select([sys.stdin], [], [], 0.01)[0]:
+                    code = sys.stdin.read(1)
+                    if code == "A":
+                        return "up"
+                    if code == "B":
+                        return "down"
+            return "esc"
+        return ch.lower() if ch else None
 
 
 @dataclass
@@ -88,11 +103,26 @@ class MonitorState:
     last_commit_summary: str = "-"
     active_pid: int | None = None
     pending_remote_sha: str | None = None
+    available_branches: list[str] = field(default_factory=list)
+    selected_branch_idx: int = 0
     logs: deque[Text] = field(default_factory=lambda: deque(maxlen=400))
 
 
 def _timestamp() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+def marquee_text(text: str, width: int, tick: int, speed: int = 2) -> str:
+    """Return a horizontally sliding window of `text` when it exceeds `width`."""
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    separator = "   •   "
+    loop_str = text + separator
+    offset = (tick // max(1, speed)) % len(loop_str)
+    doubled = loop_str + loop_str
+    return doubled[offset : offset + width]
 
 
 class MonitorUI:
@@ -103,6 +133,7 @@ class MonitorUI:
         self.console = console or Console()
         self._spinner = Spinner("dots", style="bold cyan")
         self._live: Live | None = None
+        self._tick = 0
 
     def add_event(self, message: str, style: str = "cyan") -> None:
         line = Text()
@@ -124,6 +155,7 @@ class MonitorUI:
             "pulling": ("PULLING", "bold magenta"),
             "running": ("RUNNING TASK", "bold green"),
             "approval": ("APPROVAL NEEDED", "bold black on yellow"),
+            "branch_select": ("SWITCH BRANCH", "bold black on cyan"),
             "error": ("ATTENTION", "bold red"),
         }
         return mapping.get(self.state.phase, (self.state.phase.upper(), "bold white"))
@@ -148,7 +180,9 @@ class MonitorUI:
         left.append(f"\nLast pull: ", style="dim")
         left.append(f"{s.last_pull_at}", style="white")
         if s.last_commit_summary and s.last_commit_summary != "-":
-            left.append(f"  ({s.last_commit_summary[:48]})", style="dim")
+            marquee_width = max(22, (self.console.size.width // 2) - 24)
+            sliding = marquee_text(s.last_commit_summary, marquee_width, self._tick, speed=2)
+            left.append(f"  ({sliding})", style="dim")
 
         right = Table.grid(padding=(0, 1))
         right.add_column()
@@ -195,8 +229,45 @@ class MonitorUI:
         msg.append(" Keep running", style="dim")
         return Panel(msg, border_style="bold yellow", title="[bold yellow]Action Required[/bold yellow]")
 
+    def _build_branch_selector(self) -> Panel:
+        s = self.state
+        branches = s.available_branches
+        lines: list[Text] = []
+        if not branches:
+            lines.append(Text("No remote branches found.", style="yellow"))
+        else:
+            max_rows = 6
+            total = len(branches)
+            start = max(0, min(s.selected_branch_idx - max_rows // 2, total - max_rows))
+            end = min(total, start + max_rows)
+            for idx in range(start, end):
+                br = branches[idx]
+                row = Text()
+                is_selected = idx == s.selected_branch_idx
+                is_current = br == s.branch
+                row.append(" ▶ " if is_selected else "   ", style="bold cyan")
+                row.append(f"{br}", style="bold white on blue" if is_selected else "white")
+                if is_current:
+                    row.append("  (current)", style="dim green")
+                lines.append(row)
+
+        hint = Text()
+        hint.append("\n[↑/↓]", style="bold cyan")
+        hint.append(" Navigate   ", style="dim")
+        hint.append("[Enter]", style="bold green")
+        hint.append(" Switch & Pull   ", style="dim")
+        hint.append("[Esc]", style="bold red")
+        hint.append(" Cancel", style="dim")
+        lines.append(hint)
+        return Panel(
+            Group(*lines),
+            border_style="bold cyan",
+            title=f"[bold cyan]Switch Remote Branch ({s.remote})[/bold cyan]",
+            padding=(0, 1),
+        )
+
     def _build_logs_panel(self) -> Panel:
-        reserved = 12 if self.state.phase == "approval" else 7
+        reserved = 12 if self.state.phase == "approval" else (16 if self.state.phase == "branch_select" else 7)
         max_visible = max(6, self.console.size.height - reserved)
         visible_lines = list(self.state.logs)[-max_visible:]
         content: Any = Group(*visible_lines) if visible_lines else Text("Waiting for events...", style="dim")
@@ -211,10 +282,12 @@ class MonitorUI:
         footer = Text()
         footer.append(" [r]", style="bold cyan")
         footer.append(" Check now   ", style="dim")
+        footer.append("[b]", style="bold magenta")
+        footer.append(" Switch branch   ", style="dim")
         footer.append("[k]", style="bold yellow")
-        footer.append(" Stop active task   ", style="dim")
+        footer.append(" Stop task   ", style="dim")
         footer.append("[c]", style="bold white")
-        footer.append(" Clear logs   ", style="dim")
+        footer.append(" Clear   ", style="dim")
         footer.append("[q]", style="bold red")
         footer.append(" Quit", style="dim")
         return footer
@@ -225,6 +298,14 @@ class MonitorUI:
             layout.split_column(
                 Layout(self._build_header(), name="header", size=5),
                 Layout(self._build_approval_banner(), name="alert", size=4),
+                Layout(self._build_logs_panel(), name="logs"),
+                Layout(self._build_footer(), name="footer", size=1),
+            )
+        elif self.state.phase == "branch_select":
+            branch_box_size = min(10, max(5, len(self.state.available_branches) + 4))
+            layout.split_column(
+                Layout(self._build_header(), name="header", size=5),
+                Layout(self._build_branch_selector(), name="branches", size=branch_box_size),
                 Layout(self._build_logs_panel(), name="logs"),
                 Layout(self._build_footer(), name="footer", size=1),
             )
@@ -247,5 +328,6 @@ class MonitorUI:
         return self._live
 
     def refresh(self) -> None:
+        self._tick += 1
         if self._live is not None:
             self._live.update(self.render(), refresh=True)

@@ -16,9 +16,12 @@ from git_listener.git_ops import (
     get_local_sha,
     get_remote_sha,
     get_tracking_info,
+    list_remote_branches,
     pull_ff_only,
+    switch_branch,
 )
 from git_listener.runner import ManagedProcess
+from git_listener.tui import marquee_text
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -167,6 +170,31 @@ class GitListenerTests(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
         finally:
             os.chdir(old_cwd)
+
+    def test_list_remote_branches_and_switch_branch(self) -> None:
+        _git(["checkout", "-b", "feature/demo"], cwd=self.producer)
+        (self.producer / "feature.txt").write_text("from feature\n", encoding="utf-8")
+        _git(["add", "feature.txt"], cwd=self.producer)
+        _git(["commit", "-m", "add feature"], cwd=self.producer)
+        _git(["push", "-u", "origin", "feature/demo"], cwd=self.producer)
+
+        branches = list_remote_branches(self.consumer, "origin")
+        self.assertIn("feature/demo", branches)
+
+        res = switch_branch(self.consumer, "origin", "feature/demo")
+        self.assertTrue(res.success)
+        self.assertTrue((self.consumer / "feature.txt").is_file())
+        self.assertIn("add feature", res.commit_summary)
+
+    def test_marquee_text_sliding(self) -> None:
+        self.assertEqual(marquee_text("short msg", 20, tick=5), "short msg")
+        long_msg = "abc1234 feat: very long commit message that should slide smoothly"
+        frame0 = marquee_text(long_msg, 16, tick=0, speed=1)
+        frame1 = marquee_text(long_msg, 16, tick=1, speed=1)
+        self.assertEqual(len(frame0), 16)
+        self.assertEqual(len(frame1), 16)
+        self.assertNotEqual(frame0, frame1)
+        self.assertEqual(frame0[1:], frame1[:-1])
 
 
 if __name__ == "__main__":
