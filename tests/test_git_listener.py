@@ -1,0 +1,173 @@
+"""Integration tests for git-listener."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from git_listener.cli import main as cli_main
+from git_listener.config import ListenerConfig, load_config, resolve_cwd, save_config
+from git_listener.git_ops import (
+    find_repo_root,
+    get_local_sha,
+    get_remote_sha,
+    get_tracking_info,
+    pull_ff_only,
+)
+from git_listener.runner import ManagedProcess
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+class GitListenerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.bare = self.base / "remote.git"
+        self.bare.mkdir()
+        _git(["init", "--bare"], cwd=self.bare)
+
+        # Seed initial commit from a producer clone
+        self.producer = self.base / "producer"
+        _git(["clone", str(self.bare), str(self.producer)], cwd=self.base)
+        _git(["config", "user.name", "Test"], cwd=self.producer)
+        _git(["config", "user.email", "test@example.com"], cwd=self.producer)
+        (self.producer / "app.py").write_text("print('v1')\n", encoding="utf-8")
+        _git(["add", "app.py"], cwd=self.producer)
+        _git(["commit", "-m", "init"], cwd=self.producer)
+        _git(["push", "-u", "origin", "HEAD"], cwd=self.producer)
+
+        # Consumer clone (monitored by git-listener)
+        self.consumer = self.base / "consumer"
+        _git(["clone", str(self.bare), str(self.consumer)], cwd=self.base)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_repo_discovery_and_remote_change_detection(self) -> None:
+        root = find_repo_root(self.consumer)
+        self.assertEqual(root, self.consumer.resolve())
+
+        tracking = get_tracking_info(root)
+        self.assertEqual(tracking.remote, "origin")
+
+        local_before = get_local_sha(root)
+        remote_before = get_remote_sha(root, tracking.remote, tracking.branch)
+        self.assertEqual(local_before, remote_before)
+
+        # Push a new commit from producer
+        (self.producer / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        _git(["add", "app.py"], cwd=self.producer)
+        _git(["commit", "-m", "update to v2"], cwd=self.producer)
+        _git(["push"], cwd=self.producer)
+
+        remote_after = get_remote_sha(root, tracking.remote, tracking.branch)
+        self.assertIsNotNone(remote_after)
+        self.assertNotEqual(local_before, remote_after)
+
+        pull_res = pull_ff_only(root, tracking.remote, tracking.branch)
+        self.assertTrue(pull_res.success)
+        self.assertEqual(pull_res.new_sha, remote_after)
+        self.assertIn("v2", (self.consumer / "app.py").read_text(encoding="utf-8"))
+
+    def test_pull_ff_only_protects_dirty_working_tree(self) -> None:
+        tracking = get_tracking_info(self.consumer)
+
+        # Producer updates app.py
+        (self.producer / "app.py").write_text("print('remote v2')\n", encoding="utf-8")
+        _git(["add", "app.py"], cwd=self.producer)
+        _git(["commit", "-m", "remote edit"], cwd=self.producer)
+        _git(["push"], cwd=self.producer)
+
+        # Consumer has uncommitted local edit on app.py
+        (self.consumer / "app.py").write_text("print('local wip')\n", encoding="utf-8")
+
+        pull_res = pull_ff_only(self.consumer, tracking.remote, tracking.branch)
+        self.assertFalse(pull_res.success)
+        self.assertIn("local wip", (self.consumer / "app.py").read_text(encoding="utf-8"))
+
+    def test_config_roundtrip_and_cwd_resolution(self) -> None:
+        sub = self.consumer / "scripts"
+        sub.mkdir()
+        cfg = ListenerConfig(
+            command="python main.py",
+            cwd="scripts",
+            interval=10,
+            auto_restart=True,
+        )
+        saved = save_config(self.consumer, cfg)
+        self.assertEqual(saved, self.consumer / ".git" / "git-listener.toml")
+
+        loaded, path = load_config(self.consumer)
+        self.assertEqual(path, saved)
+        assert loaded is not None
+        self.assertEqual(loaded.command, "python main.py")
+        self.assertEqual(loaded.cwd, "scripts")
+        self.assertEqual(loaded.interval, 10)
+        self.assertTrue(loaded.auto_restart)
+        self.assertEqual(resolve_cwd(self.consumer, loaded.cwd), sub.resolve())
+
+    def test_managed_process_streaming_and_graceful_stop(self) -> None:
+        cmd = f'"{sys.executable}" -c "import sys, time; print(\'hello-stream\', flush=True); time.sleep(30)"'
+        proc = ManagedProcess(cmd, self.consumer)
+        try:
+            self.assertTrue(proc.is_running())
+            deadline = time.monotonic() + 5.0
+            collected: list[str] = []
+            while time.monotonic() < deadline:
+                collected.extend(proc.drain_output())
+                if any("hello-stream" in line for line in collected):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(any("hello-stream" in line for line in collected))
+        finally:
+            proc.stop_gracefully(timeout=2.0)
+
+        self.assertFalse(proc.is_running())
+
+    def test_cli_once_pulls_and_runs_command_in_cwd(self) -> None:
+        sub = self.consumer / "runner_dir"
+        sub.mkdir()
+        marker = sub / "ran.txt"
+
+        (self.producer / "app.py").write_text("print('v3')\n", encoding="utf-8")
+        _git(["add", "app.py"], cwd=self.producer)
+        _git(["commit", "-m", "v3"], cwd=self.producer)
+        _git(["push"], cwd=self.producer)
+
+        old_cwd = Path.cwd()
+        try:
+            import os
+
+            os.chdir(self.consumer)
+            code = cli_main(
+                [
+                    "--once",
+                    "--cmd",
+                    f'"{sys.executable}" -c "open(\'ran.txt\', \'w\').write(\'ok\')"',
+                    "--cwd",
+                    "runner_dir",
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
+        finally:
+            os.chdir(old_cwd)
+
+
+if __name__ == "__main__":
+    unittest.main()
