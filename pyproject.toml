@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-listener"
+version = "0.1.0"
+description = "Cross-platform CLI & TUI console monitor that watches a git remote for pushes, auto-pulls safely, and runs custom commands with live merged output."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+git-listener = "git_listener.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
