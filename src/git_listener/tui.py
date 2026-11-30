@@ -105,6 +105,8 @@ class MonitorState:
     pending_remote_sha: str | None = None
     available_branches: list[str] = field(default_factory=list)
     selected_branch_idx: int = 0
+    available_commands: list[str] = field(default_factory=list)
+    selected_cmd_idx: int = 0
     logs: deque[Text] = field(default_factory=lambda: deque(maxlen=400))
 
 
@@ -156,6 +158,7 @@ class MonitorUI:
             "running": ("RUNNING TASK", "bold green"),
             "approval": ("APPROVAL NEEDED", "bold black on yellow"),
             "branch_select": ("SWITCH BRANCH", "bold black on cyan"),
+            "cmd_select": ("SWITCH COMMAND", "bold black on green"),
             "error": ("ATTENTION", "bold red"),
         }
         return mapping.get(self.state.phase, (self.state.phase.upper(), "bold white"))
@@ -229,45 +232,56 @@ class MonitorUI:
         msg.append(" Keep running", style="dim")
         return Panel(msg, border_style="bold yellow", title="[bold yellow]Action Required[/bold yellow]")
 
-    def _build_branch_selector(self) -> Panel:
-        s = self.state
-        branches = s.available_branches
+    def _build_picker_panel(
+        self,
+        title: str,
+        items: list[str],
+        selected_idx: int,
+        current_item: str,
+        confirm_label: str,
+        empty_msg: str,
+        border_style: str = "bold cyan",
+    ) -> Panel:
         lines: list[Text] = []
-        if not branches:
-            lines.append(Text("No remote branches found.", style="yellow"))
+        if not items:
+            lines.append(Text(empty_msg, style="yellow"))
         else:
             max_rows = 6
-            total = len(branches)
-            start = max(0, min(s.selected_branch_idx - max_rows // 2, total - max_rows))
+            total = len(items)
+            start = max(0, min(selected_idx - max_rows // 2, total - max_rows))
             end = min(total, start + max_rows)
             for idx in range(start, end):
-                br = branches[idx]
+                item = items[idx]
                 row = Text()
-                is_selected = idx == s.selected_branch_idx
-                is_current = br == s.branch
+                is_selected = idx == selected_idx
+                is_current = item == current_item
                 row.append(" ▶ " if is_selected else "   ", style="bold cyan")
-                row.append(f"{br}", style="bold white on blue" if is_selected else "white")
+                row.append(f"{item}", style="bold white on blue" if is_selected else "white")
                 if is_current:
-                    row.append("  (current)", style="dim green")
+                    row.append("  (active)", style="dim green")
                 lines.append(row)
 
         hint = Text()
         hint.append("\n[↑/↓]", style="bold cyan")
         hint.append(" Navigate   ", style="dim")
         hint.append("[Enter]", style="bold green")
-        hint.append(" Switch & Pull   ", style="dim")
+        hint.append(f" {confirm_label}   ", style="dim")
         hint.append("[Esc]", style="bold red")
         hint.append(" Cancel", style="dim")
         lines.append(hint)
         return Panel(
             Group(*lines),
-            border_style="bold cyan",
-            title=f"[bold cyan]Switch Remote Branch ({s.remote})[/bold cyan]",
+            border_style=border_style,
+            title=title,
             padding=(0, 1),
         )
 
     def _build_logs_panel(self) -> Panel:
-        reserved = 12 if self.state.phase == "approval" else (16 if self.state.phase == "branch_select" else 7)
+        reserved = (
+            12
+            if self.state.phase == "approval"
+            else (16 if self.state.phase in ("branch_select", "cmd_select") else 7)
+        )
         max_visible = max(6, self.console.size.height - reserved)
         visible_lines = list(self.state.logs)[-max_visible:]
         content: Any = Group(*visible_lines) if visible_lines else Text("Waiting for events...", style="dim")
@@ -281,11 +295,13 @@ class MonitorUI:
     def _build_footer(self) -> Text:
         footer = Text()
         footer.append(" [r]", style="bold cyan")
-        footer.append(" Check now   ", style="dim")
+        footer.append(" Check   ", style="dim")
         footer.append("[b]", style="bold magenta")
-        footer.append(" Switch branch   ", style="dim")
+        footer.append(" Branch   ", style="dim")
+        footer.append("[m]", style="bold green")
+        footer.append(" Cmd   ", style="dim")
         footer.append("[k]", style="bold yellow")
-        footer.append(" Stop task   ", style="dim")
+        footer.append(" Stop   ", style="dim")
         footer.append("[c]", style="bold white")
         footer.append(" Clear   ", style="dim")
         footer.append("[q]", style="bold red")
@@ -302,10 +318,36 @@ class MonitorUI:
                 Layout(self._build_footer(), name="footer", size=1),
             )
         elif self.state.phase == "branch_select":
-            branch_box_size = min(10, max(5, len(self.state.available_branches) + 4))
+            box_size = min(10, max(5, len(self.state.available_branches) + 4))
+            picker = self._build_picker_panel(
+                title=f"[bold cyan]Switch Remote Branch ({self.state.remote})[/bold cyan]",
+                items=self.state.available_branches,
+                selected_idx=self.state.selected_branch_idx,
+                current_item=self.state.branch,
+                confirm_label="Switch & Pull",
+                empty_msg="No remote branches found.",
+                border_style="bold cyan",
+            )
             layout.split_column(
                 Layout(self._build_header(), name="header", size=5),
-                Layout(self._build_branch_selector(), name="branches", size=branch_box_size),
+                Layout(picker, name="branches", size=box_size),
+                Layout(self._build_logs_panel(), name="logs"),
+                Layout(self._build_footer(), name="footer", size=1),
+            )
+        elif self.state.phase == "cmd_select":
+            box_size = min(10, max(5, len(self.state.available_commands) + 4))
+            picker = self._build_picker_panel(
+                title="[bold green]Switch Active Command[/bold green]",
+                items=self.state.available_commands,
+                selected_idx=self.state.selected_cmd_idx,
+                current_item=self.state.command,
+                confirm_label="Activate Command",
+                empty_msg="No commands configured. Run `git-listener init` to add commands.",
+                border_style="bold green",
+            )
+            layout.split_column(
+                Layout(self._build_header(), name="header", size=5),
+                Layout(picker, name="commands", size=box_size),
                 Layout(self._build_logs_panel(), name="logs"),
                 Layout(self._build_footer(), name="footer", size=1),
             )

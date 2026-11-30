@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
 
@@ -13,6 +13,7 @@ from rich.prompt import Confirm, IntPrompt, Prompt
 
 ROOT_CONFIG_NAME = ".git-listener.toml"
 GIT_DIR_CONFIG_REL = Path(".git") / "git-listener.toml"
+PROMPTS_FILE_NAME = "GIT_LISTENER_PROMPTS.md"
 
 
 @dataclass(slots=True)
@@ -20,11 +21,23 @@ class ListenerConfig:
     """Configuration for a repository's git-listener instance."""
 
     command: str = ""
+    commands: list[str] = field(default_factory=list)
+    active_command_index: int = 0
     cwd: str = "."
     interval: int = 15
     remote: str | None = None
     branch: str | None = None
     auto_restart: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.commands and self.command:
+            self.commands = [self.command]
+        elif self.commands:
+            if 0 <= self.active_command_index < len(self.commands):
+                self.command = self.commands[self.active_command_index]
+            else:
+                self.active_command_index = 0
+                self.command = self.commands[0]
 
 
 def resolve_cwd(repo_root: Path, cwd_value: str) -> Path:
@@ -61,8 +74,13 @@ def load_config(repo_root: Path) -> tuple[ListenerConfig | None, Path | None]:
         data = tomllib.load(f)
 
     interval = int(data.get("interval", 15))
+    raw_cmds = data.get("commands", [])
+    commands = [str(c) for c in raw_cmds if str(c).strip()] if isinstance(raw_cmds, list) else []
+    active_idx = int(data.get("active_command_index", 0))
     config = ListenerConfig(
         command=str(data.get("command", "")),
+        commands=commands,
+        active_command_index=active_idx,
         cwd=str(data.get("cwd", ".")),
         interval=max(2, interval),
         remote=str(data["remote"]) if data.get("remote") else None,
@@ -81,13 +99,20 @@ def save_config(
     target = path or (repo_root / GIT_DIR_CONFIG_REL)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    cmds = config.commands or ([config.command] if config.command else [])
     lines = [
         "# git-listener configuration",
         f'command = "{_toml_escape(config.command)}"',
+        f"active_command_index = {max(0, int(config.active_command_index))}",
         f'cwd = "{_toml_escape(config.cwd)}"',
         f"interval = {max(2, int(config.interval))}",
         f"auto_restart = {'true' if config.auto_restart else 'false'}",
     ]
+    if cmds:
+        lines.append("commands = [")
+        for c in cmds:
+            lines.append(f'  "{_toml_escape(c)}",')
+        lines.append("]")
     if config.remote:
         lines.append(f'remote = "{_toml_escape(config.remote)}"')
     if config.branch:
@@ -95,6 +120,53 @@ def save_config(
 
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
+
+
+def build_prompts_markdown(repo_name: str, commands: list[str], cwd: str = ".") -> str:
+    """Generate a markdown guide with AI prompts for committers."""
+    cmd_bullets = (
+        "\n".join(f"{i}. `{c}`" for i, c in enumerate(commands, start=1))
+        if commands
+        else "1. `(add your build/run commands here)`"
+    )
+    return f"""# AI Committer Prompts for `{repo_name}`
+
+This repository is watched by **git-listener** (running commands in `{cwd}`).
+Committers can paste these prompts into their AI coding assistant so every commit uses the right build/run command.
+
+## Available Run & Build Commands
+
+{cmd_bullets}
+
+---
+
+## Prompt 1 — Pick & Verify the Right Build/Run Command Before Pushing
+
+> I am about to commit and push changes to `{repo_name}`.
+> Look at the files I modified and choose the most appropriate command from the list above (in `GIT_LISTENER_PROMPTS.md`).
+> Run that command in `{cwd}` to verify there are no errors, and include the exact command you verified in my commit message summary.
+
+## Prompt 2 — Add a New Run Mode or Update `git-listener` Commands
+
+> I added a new way to run or build `{repo_name}`: `<describe new command or flags>`.
+> Update `GIT_LISTENER_PROMPTS.md` (and `.git-listener.toml` if present) to include this new command in the `commands` list without removing existing ones.
+"""
+
+
+def ensure_prompts_file(
+    repo_root: Path,
+    commands: list[str],
+    cwd: str = ".",
+) -> tuple[Path, bool]:
+    """Create `GIT_LISTENER_PROMPTS.md` once if missing; returns `(path, created)`."""
+    target = repo_root / PROMPTS_FILE_NAME
+    if target.exists():
+        return target, False
+    target.write_text(
+        build_prompts_markdown(repo_root.name, commands, cwd=cwd),
+        encoding="utf-8",
+    )
+    return target, True
 
 
 def prompt_initial_config(
@@ -117,18 +189,27 @@ def prompt_initial_config(
         console=con,
     )
 
-    command = ""
+    commands: list[str] = []
     cwd = "."
     if wants_cmd:
-        command = Prompt.ask(
-            "Command to run (e.g. [green]python main.py[/green] or [green]npm run build[/green])",
+        first_cmd = Prompt.ask(
+            "Primary command to run (e.g. [green]python main.py[/green] or [green]npm run build[/green])",
             console=con,
         ).strip()
+        if first_cmd:
+            commands.append(first_cmd)
+            while Confirm.ask(
+                "Add another command to toggle between in the TUI?",
+                default=False,
+                console=con,
+            ):
+                extra = Prompt.ask("Additional command", console=con).strip()
+                if extra and extra not in commands:
+                    commands.append(extra)
 
-        if command:
             while True:
                 cwd = Prompt.ask(
-                    "Directory to run the command in (relative to repo root or absolute)",
+                    "Directory to run commands in (relative to repo root or absolute)",
                     default=".",
                     console=con,
                 ).strip() or "."
@@ -148,7 +229,7 @@ def prompt_initial_config(
         con.print("[yellow]Interval must be at least 2 seconds.[/yellow]")
 
     auto_restart = False
-    if command:
+    if commands:
         auto_restart = Confirm.ask(
             "Auto-disband a running task on new push without asking for approval?",
             default=False,
@@ -156,7 +237,9 @@ def prompt_initial_config(
         )
 
     config = ListenerConfig(
-        command=command,
+        command=commands[0] if commands else "",
+        commands=commands,
+        active_command_index=0,
         cwd=cwd,
         interval=interval,
         auto_restart=auto_restart,

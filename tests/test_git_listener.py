@@ -10,8 +10,16 @@ import time
 import unittest
 
 from git_listener.cli import main as cli_main
-from git_listener.config import ListenerConfig, load_config, resolve_cwd, save_config
+from git_listener.config import (
+    ListenerConfig,
+    PROMPTS_FILE_NAME,
+    ensure_prompts_file,
+    load_config,
+    resolve_cwd,
+    save_config,
+)
 from git_listener.git_ops import (
+    commit_and_push_file,
     find_repo_root,
     get_local_sha,
     get_remote_sha,
@@ -195,6 +203,37 @@ class GitListenerTests(unittest.TestCase):
         self.assertEqual(len(frame1), 16)
         self.assertNotEqual(frame0, frame1)
         self.assertEqual(frame0[1:], frame1[:-1])
+
+    def test_multi_command_config_and_prompts_push(self) -> None:
+        cfg = ListenerConfig(
+            commands=["python main.py", "python main.py --dev", "pytest -v"],
+            active_command_index=1,
+            cwd=".",
+            interval=12,
+        )
+        self.assertEqual(cfg.command, "python main.py --dev")
+        save_config(self.consumer, cfg)
+        loaded, _ = load_config(self.consumer)
+        assert loaded is not None
+        self.assertEqual(loaded.commands, ["python main.py", "python main.py --dev", "pytest -v"])
+        self.assertEqual(loaded.active_command_index, 1)
+        self.assertEqual(loaded.command, "python main.py --dev")
+
+        _git(["config", "user.name", "Consumer"], cwd=self.consumer)
+        _git(["config", "user.email", "consumer@example.com"], cwd=self.consumer)
+        tracking = get_tracking_info(self.consumer)
+
+        prompts_path, created = ensure_prompts_file(self.consumer, loaded.commands)
+        self.assertTrue(created)
+        self.assertEqual(prompts_path.name, PROMPTS_FILE_NAME)
+        self.assertIn("python main.py --dev", prompts_path.read_text(encoding="utf-8"))
+
+        ok, msg = commit_and_push_file(self.consumer, prompts_path, tracking.remote, tracking.branch)
+        self.assertTrue(ok, msg)
+
+        # Second call should be a no-op
+        _, created_again = ensure_prompts_file(self.consumer, loaded.commands)
+        self.assertFalse(created_again)
 
 
 if __name__ == "__main__":

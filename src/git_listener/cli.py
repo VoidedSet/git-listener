@@ -9,11 +9,14 @@ import sys
 import time
 
 from rich.console import Console
+from rich.prompt import Confirm
 from rich.table import Table
 
 from git_listener import __version__
 from git_listener.config import (
     ListenerConfig,
+    PROMPTS_FILE_NAME,
+    ensure_prompts_file,
     find_config_path,
     load_config,
     prompt_initial_config,
@@ -23,6 +26,7 @@ from git_listener.config import (
 from git_listener.git_ops import (
     GitError,
     TrackingInfo,
+    commit_and_push_file,
     find_repo_root,
     get_commit_summary,
     get_local_sha,
@@ -71,14 +75,19 @@ def _resolve_config(
     repo_root: Path,
     args: argparse.Namespace,
     console: Console,
-) -> ListenerConfig:
+) -> tuple[ListenerConfig, bool]:
     loaded, _ = load_config(repo_root)
+    is_first_setup = False
     if loaded is None and not args.cmd and not args.once:
         loaded = prompt_initial_config(repo_root, console=console)
+        is_first_setup = True
     config = loaded or ListenerConfig()
 
     if args.cmd is not None:
         config.command = args.cmd
+        if args.cmd not in config.commands:
+            config.commands.append(args.cmd)
+        config.active_command_index = config.commands.index(args.cmd)
     if args.cwd is not None:
         config.cwd = args.cwd
     if args.interval is not None:
@@ -89,7 +98,38 @@ def _resolve_config(
         config.branch = args.branch
     if args.auto_restart:
         config.auto_restart = True
-    return config
+    return config, is_first_setup
+
+
+def _maybe_publish_prompts(
+    repo_root: Path,
+    tracking: TrackingInfo,
+    config: ListenerConfig,
+    console: Console,
+) -> None:
+    """Create and push `GIT_LISTENER_PROMPTS.md` once if it does not exist yet."""
+    if (repo_root / PROMPTS_FILE_NAME).exists():
+        return
+    if not Confirm.ask(
+        f"Create & push [bold cyan]{PROMPTS_FILE_NAME}[/bold cyan] (AI committer prompts) once?",
+        default=True,
+        console=console,
+    ):
+        return
+    prompts_path, created = ensure_prompts_file(
+        repo_root,
+        config.commands or ([config.command] if config.command else []),
+        cwd=config.cwd,
+    )
+    if created:
+        ok, msg = commit_and_push_file(
+            repo_root,
+            prompts_path,
+            tracking.remote,
+            tracking.branch,
+        )
+        style = "green" if ok else "yellow"
+        console.print(f"[{style}]{msg}[/{style}]\n")
 
 
 def _cmd_status(
@@ -286,10 +326,19 @@ def _run_monitor(
                     active_proc = None
                     state.phase = "listening"
                     ui.add_event("Task stopped by user.", style="yellow")
-                elif key == "r" and state.phase not in ("approval", "branch_select"):
+                elif key == "r" and state.phase not in ("approval", "branch_select", "cmd_select"):
                     snoozed_sha = None
                     next_check_at = time.monotonic()
-                elif key == "b" and state.phase not in ("approval", "branch_select"):
+                elif key == "m" and state.phase not in ("approval", "branch_select", "cmd_select"):
+                    cmds = config.commands or ([config.command] if config.command else [])
+                    state.available_commands = cmds
+                    state.selected_cmd_idx = (
+                        cmds.index(config.command) if config.command in cmds else 0
+                    )
+                    state.phase = "cmd_select"
+                    state.status_detail = "Select active command"
+                    continue
+                elif key == "b" and state.phase not in ("approval", "branch_select", "cmd_select"):
                     state.phase = "checking"
                     state.status_detail = f"Fetching branches from {tracking.remote}..."
                     ui.refresh()
@@ -373,6 +422,26 @@ def _run_monitor(
                                     state.phase = "listening"
                             next_check_at = time.monotonic() + config.interval
 
+                # 2c. Handle command selection modal
+                if state.phase == "cmd_select":
+                    total_c = len(state.available_commands)
+                    if key == "up" and total_c > 0:
+                        state.selected_cmd_idx = (state.selected_cmd_idx - 1) % total_c
+                    elif key == "down" and total_c > 0:
+                        state.selected_cmd_idx = (state.selected_cmd_idx + 1) % total_c
+                    elif key in ("esc", "m"):
+                        state.phase = "running" if active_proc else "listening"
+                    elif key in ("\r", "\n") and total_c > 0:
+                        chosen_cmd = state.available_commands[state.selected_cmd_idx]
+                        config.active_command_index = state.selected_cmd_idx
+                        config.command = chosen_cmd
+                        state.command = chosen_cmd
+                        cfg_file = find_config_path(tracking.repo_root)
+                        if cfg_file is not None:
+                            save_config(tracking.repo_root, config, path=cfg_file)
+                        state.phase = "running" if active_proc else "listening"
+                        ui.add_event(f"✓ Active command set to: {chosen_cmd}", style="bold green")
+
                 # 3. Handle approval state if active process & new push detected
                 if state.phase == "approval":
                     if key in ("y", "\r", "\n"):
@@ -400,7 +469,7 @@ def _run_monitor(
 
                 # 4. Periodic remote poll
                 now = time.monotonic()
-                if state.phase not in ("approval", "branch_select") and now >= next_check_at:
+                if state.phase not in ("approval", "branch_select", "cmd_select") and now >= next_check_at:
                     prev_phase = "running" if active_proc is not None else "listening"
                     state.phase = "checking"
                     state.status_detail = f"Querying {tracking.remote}/{tracking.branch}..."
@@ -473,7 +542,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         repo_root = find_repo_root()
         if args.action == "init":
-            prompt_initial_config(repo_root, console=console)
+            cfg = prompt_initial_config(repo_root, console=console)
+            tracking = get_tracking_info(
+                repo_root,
+                remote_override=args.remote or cfg.remote,
+                branch_override=args.branch or cfg.branch,
+            )
+            _maybe_publish_prompts(repo_root, tracking, cfg, console)
             return 0
 
         if args.action == "status":
@@ -485,12 +560,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             return _cmd_status(tracking, loaded, cfg_path, console)
 
-        config = _resolve_config(repo_root, args, console)
+        config, is_first_setup = _resolve_config(repo_root, args, console)
         tracking = get_tracking_info(
             repo_root,
             remote_override=config.remote,
             branch_override=config.branch,
         )
+        if is_first_setup:
+            _maybe_publish_prompts(repo_root, tracking, config, console)
 
         if args.once:
             return _run_once(tracking, config, console)

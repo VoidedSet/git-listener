@@ -206,3 +206,32 @@ def switch_branch(repo_root: Path, remote: str, branch: str) -> PullResult:
         return PullResult(success=False, message=err, old_sha=old_sha, new_sha=old_sha)
 
     return pull_ff_only(repo_root, remote, branch)
+
+
+def commit_and_push_file(
+    repo_root: Path,
+    file_path: Path,
+    remote: str,
+    branch: str,
+    message: str = "chore: add git-listener AI command prompts",
+) -> tuple[bool, str]:
+    """Stage `file_path`, commit if changed, and push to `remote/branch`."""
+    rel = file_path.resolve().relative_to(repo_root.resolve())
+    add_res = _run_git(["add", str(rel)], cwd=repo_root)
+    if add_res.returncode != 0:
+        return False, add_res.stderr.strip() or f"Failed to stage {rel}."
+
+    diff_res = _run_git(["diff", "--cached", "--quiet", "--", str(rel)], cwd=repo_root)
+    if diff_res.returncode == 0:
+        return True, f"{rel} already committed."
+
+    commit_res = _run_git(["commit", "-m", message, "--", str(rel)], cwd=repo_root)
+    if commit_res.returncode != 0:
+        return False, commit_res.stderr.strip() or commit_res.stdout.strip() or "git commit failed."
+
+    push_res = _run_git(["push", remote, branch], cwd=repo_root, timeout=60.0)
+    if push_res.returncode != 0:
+        err = push_res.stderr.strip() or push_res.stdout.strip() or "git push failed."
+        return False, f"Committed {rel}, but push failed: {err}"
+
+    return True, f"Committed & pushed {rel} to {remote}/{branch}."
