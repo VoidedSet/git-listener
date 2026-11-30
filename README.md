@@ -67,6 +67,7 @@ On the first run in a repository, `git-listener` walks you through a quick setup
 - `r` — Refresh remote (pull if behind) and run the active command immediately
 - `b` — Switch remote branch to pull from (`↑/↓` or `w/s` to navigate, `Enter` to switch, `Esc` to cancel)
 - `m` — Switch active command from your configured `commands` list (`↑/↓` or `w/s` + `Enter`)
+- `↑` / `↓` / `PgUp` / `PgDn` / `End` — Scroll through log & command output history
 - `k` — Stop the currently running task
 - `c` — Clear the log panel
 - `q` — Gracefully stop any active task and quit

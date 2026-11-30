@@ -30,7 +30,7 @@ from git_listener.git_ops import (
     switch_branch,
 )
 from git_listener.runner import ManagedProcess
-from git_listener.tui import marquee_text
+from git_listener.tui import MonitorState, MonitorUI, marquee_text
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -276,6 +276,39 @@ class GitListenerTests(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding="utf-8"), "from-trailer")
         finally:
             os.chdir(old_cwd)
+
+    def test_tui_log_scrolling_and_perf_meters(self) -> None:
+        state = MonitorState(
+            repo_name="demo",
+            repo_root=self.consumer,
+            remote="origin",
+            branch="main",
+            local_sha="a" * 40,
+            remote_sha="a" * 40,
+            command="echo hi",
+            cwd=self.consumer,
+            interval=15,
+            cpu_percent=42.0,
+            ram_percent=85.0,
+        )
+        ui = MonitorUI(state)
+        for i in range(30):
+            ui.add_cmd_output(f"line-{i}")
+        self.assertEqual(state.log_scroll_offset, 0)
+
+        ui.scroll_logs(5)
+        self.assertEqual(state.log_scroll_offset, 5)
+        # Adding new output keeps viewport anchored while scrolled up
+        ui.add_cmd_output("line-30")
+        self.assertEqual(state.log_scroll_offset, 6)
+
+        ui.scroll_to_bottom()
+        self.assertEqual(state.log_scroll_offset, 0)
+
+        low_cells = ui._meter_column(10.0, height=3)
+        high_cells = ui._meter_column(95.0, height=3)
+        self.assertEqual(len(low_cells), 3)
+        self.assertEqual(high_cells[0][1], "red")
 
 
 if __name__ == "__main__":

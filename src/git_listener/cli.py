@@ -302,6 +302,13 @@ def _run_monitor(
     pending_op: tuple[str, Future[Any]] | None = None
     pending_switch_branch: str = ""
     manual_refresh_run = False
+    next_perf_sample_at = 0.0
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        psutil.cpu_percent(interval=None)
+    except ImportError:
+        psutil = None  # type: ignore[assignment]
 
     def _submit_pull() -> None:
         nonlocal pending_op
@@ -436,7 +443,22 @@ def _run_monitor(
                     break
                 elif key == "c":
                     state.logs.clear()
+                    ui.scroll_to_bottom()
                     ui.add_event("Logs cleared.", style="dim")
+                elif (
+                    key in ("up", "down", "pgup", "pgdn", "end")
+                    and state.phase not in ("branch_select", "cmd_select")
+                ):
+                    if key == "up":
+                        ui.scroll_logs(3)
+                    elif key == "down":
+                        ui.scroll_logs(-3)
+                    elif key == "pgup":
+                        ui.scroll_logs(max(6, console.size.height - 10))
+                    elif key == "pgdn":
+                        ui.scroll_logs(-max(6, console.size.height - 10))
+                    elif key == "end":
+                        ui.scroll_to_bottom()
                 elif key == "k" and active_proc is not None and active_proc.is_running():
                     ui.add_event(f"Stopping active task (PID {active_proc.pid})...", style="yellow")
                     ui.refresh()
@@ -576,7 +598,13 @@ def _run_monitor(
                         ),
                     )
 
-                # 5. Update countdown detail
+                # 5. Update countdown detail & sample CPU/RAM once per second
+                now = time.monotonic()
+                if psutil is not None and now >= next_perf_sample_at:
+                    state.cpu_percent = float(psutil.cpu_percent(interval=None))
+                    state.ram_percent = float(psutil.virtual_memory().percent)
+                    next_perf_sample_at = now + 1.0
+
                 if state.phase in ("listening", "running", "error") and pending_op is None:
                     remaining = max(0, int(next_check_at - time.monotonic()))
                     if active_proc is not None and active_proc.is_running():

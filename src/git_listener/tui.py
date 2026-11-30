@@ -57,6 +57,12 @@ class KeyReader:
                         return "up"
                     if ext == "P":
                         return "down"
+                    if ext == "I":
+                        return "pgup"
+                    if ext == "Q":
+                        return "pgdn"
+                    if ext == "O":
+                        return "end"
                     return None
                 if ch == "\x1b":
                     if msvcrt.kbhit():
@@ -67,6 +73,12 @@ class KeyReader:
                                 return "up"
                             if code == "B":
                                 return "down"
+                            if code == "F":
+                                return "end"
+                            if code in ("5", "6") and msvcrt.kbhit():
+                                tilde = msvcrt.getwch()
+                                if tilde == "~":
+                                    return "pgup" if code == "5" else "pgdn"
                         return None
                     return "esc"
                 return ch.lower()
@@ -81,7 +93,7 @@ class KeyReader:
             return None
         ch = sys.stdin.read(1)
         if ch == "\x1b":
-            # Check for ANSI arrow escape sequence
+            # Check for ANSI arrow/page escape sequence
             if select.select([sys.stdin], [], [], 0.01)[0]:
                 seq = sys.stdin.read(1)
                 if seq == "[" and select.select([sys.stdin], [], [], 0.01)[0]:
@@ -90,6 +102,12 @@ class KeyReader:
                         return "up"
                     if code == "B":
                         return "down"
+                    if code == "F":
+                        return "end"
+                    if code in ("5", "6", "4") and select.select([sys.stdin], [], [], 0.01)[0]:
+                        tilde = sys.stdin.read(1)
+                        if tilde == "~":
+                            return {"5": "pgup", "6": "pgdn", "4": "end"}[code]
             return "esc"
         return ch.lower() if ch else None
 
@@ -117,7 +135,10 @@ class MonitorState:
     selected_branch_idx: int = 0
     available_commands: list[str] = field(default_factory=list)
     selected_cmd_idx: int = 0
-    logs: deque[Text] = field(default_factory=lambda: deque(maxlen=400))
+    cpu_percent: float = 0.0
+    ram_percent: float = 0.0
+    log_scroll_offset: int = 0
+    logs: deque[Text] = field(default_factory=lambda: deque(maxlen=2000))
 
 
 def _timestamp() -> str:
@@ -152,6 +173,10 @@ class MonitorUI:
         line.append(f"[{_timestamp()}] ", style="dim")
         line.append(message, style=style)
         self.state.logs.append(line)
+        if self.state.log_scroll_offset > 0:
+            self.state.log_scroll_offset = min(
+                len(self.state.logs), self.state.log_scroll_offset + 1
+            )
 
     def add_cmd_output(self, raw_line: str) -> None:
         line = Text()
@@ -159,6 +184,21 @@ class MonitorUI:
         line.append("│ ", style="bright_black")
         line.append(raw_line)
         self.state.logs.append(line)
+        if self.state.log_scroll_offset > 0:
+            self.state.log_scroll_offset = min(
+                len(self.state.logs), self.state.log_scroll_offset + 1
+            )
+
+    def scroll_logs(self, delta: int) -> None:
+        """Scroll log history (`delta > 0` scrolls up, `delta < 0` scrolls down)."""
+        max_offset = max(0, len(self.state.logs) - 5)
+        self.state.log_scroll_offset = max(
+            0, min(max_offset, self.state.log_scroll_offset + delta)
+        )
+
+    def scroll_to_bottom(self) -> None:
+        """Return to auto-following the latest log output."""
+        self.state.log_scroll_offset = 0
 
     def _phase_badge(self) -> tuple[str, str]:
         mapping = {
@@ -173,6 +213,39 @@ class MonitorUI:
         }
         return mapping.get(self.state.phase, (self.state.phase.upper(), "bold white"))
 
+    @staticmethod
+    def _meter_column(percent: float, height: int = 3) -> list[tuple[str, str]]:
+        """Return top-to-bottom `(char, style)` cells for a vertical usage bar."""
+        clamped = max(0.0, min(100.0, percent))
+        color = "green" if clamped < 50 else ("yellow" if clamped < 80 else "red")
+        step = 100.0 / height
+        cells: list[tuple[str, str]] = []
+        for row_from_bottom in range(height - 1, -1, -1):
+            low = row_from_bottom * step
+            if clamped >= low + step * 0.75:
+                cells.append(("██", color))
+            elif clamped >= low + step * 0.25:
+                cells.append(("▄▄", color))
+            else:
+                cells.append(("░░", "bright_black"))
+        return cells
+
+    def _build_perf_bars(self) -> Text:
+        cpu_cells = self._meter_column(self.state.cpu_percent, height=3)
+        ram_cells = self._meter_column(self.state.ram_percent, height=3)
+        out = Text()
+        for (c_ch, c_st), (r_ch, r_st) in zip(cpu_cells, ram_cells):
+            out.append("  ")
+            out.append(c_ch, style=c_st)
+            out.append("    ")
+            out.append(r_ch, style=r_st)
+            out.append("\n")
+        cpu_pct = int(round(self.state.cpu_percent))
+        ram_pct = int(round(self.state.ram_percent))
+        out.append(f"C{cpu_pct:>2}% ", style="bold white")
+        out.append(f"R{ram_pct:>2}%", style="bold white")
+        return out
+
     def _build_header(self) -> Panel:
         s = self.state
         badge_text, badge_style = self._phase_badge()
@@ -180,6 +253,7 @@ class MonitorUI:
         grid = Table.grid(expand=True)
         grid.add_column(ratio=1)
         grid.add_column(ratio=1)
+        grid.add_column(width=12, justify="right")
 
         left = Text()
         left.append("Repo: ", style="dim")
@@ -193,7 +267,7 @@ class MonitorUI:
         left.append(f"\nLast pull: ", style="dim")
         left.append(f"{s.last_pull_at}", style="white")
         if s.last_commit_summary and s.last_commit_summary != "-":
-            marquee_width = max(22, (self.console.size.width // 2) - 24)
+            marquee_width = max(20, (self.console.size.width // 2) - 28)
             sliding = marquee_text(s.last_commit_summary, marquee_width, self._tick, speed=4)
             left.append(f"  ({sliding})", style="dim")
 
@@ -220,7 +294,7 @@ class MonitorUI:
         cwd_line.append(str(s.cwd), style="dim white")
         right.add_row("", cwd_line)
 
-        grid.add_row(left, right)
+        grid.add_row(left, right, self._build_perf_bars())
         return Panel(
             grid,
             title="[bold cyan]git-listener[/bold cyan] [dim]Console Monitor[/dim]",
@@ -288,16 +362,26 @@ class MonitorUI:
 
     def _build_logs_panel(self) -> Panel:
         reserved = (
-            12
+            13
             if self.state.phase == "approval"
-            else (16 if self.state.phase in ("branch_select", "cmd_select") else 7)
+            else (17 if self.state.phase in ("branch_select", "cmd_select") else 8)
         )
         max_visible = max(6, self.console.size.height - reserved)
-        visible_lines = list(self.state.logs)[-max_visible:]
+        all_logs = list(self.state.logs)
+        total = len(all_logs)
+        offset = max(0, min(self.state.log_scroll_offset, max(0, total - 1)))
+        end = max(0, total - offset)
+        start = max(0, end - max_visible)
+        visible_lines = all_logs[start:end]
         content: Any = Group(*visible_lines) if visible_lines else Text("Waiting for events...", style="dim")
+
+        if offset > 0:
+            title = f"[bold white]Execution & Event Logs[/bold white] [bold yellow](↑ {offset} lines | End: bottom)[/bold yellow]"
+        else:
+            title = "[bold white]Execution & Event Logs[/bold white] [dim](auto-scroll)[/dim]"
         return Panel(
             content,
-            title="[bold white]Execution & Event Logs[/bold white]",
+            title=title,
             border_style="bright_black",
             padding=(0, 1),
         )
@@ -305,15 +389,17 @@ class MonitorUI:
     def _build_footer(self) -> Text:
         footer = Text()
         footer.append(" [r]", style="bold cyan")
-        footer.append(" Refresh & Run   ", style="dim")
+        footer.append(" Refresh & Run  ", style="dim")
         footer.append("[b]", style="bold magenta")
-        footer.append(" Branch   ", style="dim")
+        footer.append(" Branch  ", style="dim")
         footer.append("[m]", style="bold green")
-        footer.append(" Cmd   ", style="dim")
+        footer.append(" Cmd  ", style="dim")
+        footer.append("[↑/↓]", style="bold white")
+        footer.append(" Scroll  ", style="dim")
         footer.append("[k]", style="bold yellow")
-        footer.append(" Stop   ", style="dim")
+        footer.append(" Stop  ", style="dim")
         footer.append("[c]", style="bold white")
-        footer.append(" Clear   ", style="dim")
+        footer.append(" Clear  ", style="dim")
         footer.append("[q]", style="bold red")
         footer.append(" Quit", style="dim")
         return footer
@@ -322,7 +408,7 @@ class MonitorUI:
         layout = Layout()
         if self.state.phase == "approval":
             layout.split_column(
-                Layout(self._build_header(), name="header", size=5),
+                Layout(self._build_header(), name="header", size=6),
                 Layout(self._build_approval_banner(), name="alert", size=4),
                 Layout(self._build_logs_panel(), name="logs"),
                 Layout(self._build_footer(), name="footer", size=1),
@@ -339,7 +425,7 @@ class MonitorUI:
                 border_style="bold cyan",
             )
             layout.split_column(
-                Layout(self._build_header(), name="header", size=5),
+                Layout(self._build_header(), name="header", size=6),
                 Layout(picker, name="branches", size=box_size),
                 Layout(self._build_logs_panel(), name="logs"),
                 Layout(self._build_footer(), name="footer", size=1),
@@ -356,14 +442,14 @@ class MonitorUI:
                 border_style="bold green",
             )
             layout.split_column(
-                Layout(self._build_header(), name="header", size=5),
+                Layout(self._build_header(), name="header", size=6),
                 Layout(picker, name="commands", size=box_size),
                 Layout(self._build_logs_panel(), name="logs"),
                 Layout(self._build_footer(), name="footer", size=1),
             )
         else:
             layout.split_column(
-                Layout(self._build_header(), name="header", size=5),
+                Layout(self._build_header(), name="header", size=6),
                 Layout(self._build_logs_panel(), name="logs"),
                 Layout(self._build_footer(), name="footer", size=1),
             )
