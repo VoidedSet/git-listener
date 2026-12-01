@@ -13,6 +13,31 @@ import threading
 
 IS_WINDOWS = sys.platform == "win32"
 
+_PS_PREFIXES = (
+    "invoke-",
+    "get-",
+    "set-",
+    "new-",
+    "remove-",
+    "start-",
+    "stop-",
+    "test-",
+    "write-",
+    "select-",
+    "convert",
+    "format-",
+    "$env:",
+)
+
+
+def _is_powershell_cmd(cmd: str) -> bool:
+    """Return True when `cmd` appears to use PowerShell cmdlets or scripts."""
+    stripped = cmd.lstrip().lower()
+    if stripped.startswith(_PS_PREFIXES):
+        return True
+    first_token = stripped.split(maxsplit=1)[0] if stripped else ""
+    return first_token.endswith(".ps1")
+
 
 class ManagedProcess:
     """Runs a command or multi-step procedure asynchronously and streams merged output."""
@@ -41,8 +66,14 @@ class ManagedProcess:
         cmd = self.steps[step_idx]
         if len(self.steps) > 1:
             self.output_queue.put(f"[step {step_idx + 1}/{len(self.steps)}] ▶ {cmd}")
+        use_ps = IS_WINDOWS and _is_powershell_cmd(cmd)
+        target: str | list[str] = (
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd]
+            if use_ps
+            else cmd
+        )
         popen_kwargs: dict[str, object] = {
-            "shell": True,
+            "shell": not use_ps,
             "cwd": str(self.cwd),
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
@@ -56,7 +87,7 @@ class ManagedProcess:
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
-        return subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+        return subprocess.Popen(target, **popen_kwargs)  # type: ignore[arg-type]
 
     @property
     def pid(self) -> int:

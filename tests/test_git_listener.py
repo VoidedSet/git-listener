@@ -30,7 +30,7 @@ from git_listener.git_ops import (
     pull_ff_only,
     switch_branch,
 )
-from git_listener.runner import ManagedProcess
+from git_listener.runner import ManagedProcess, _is_powershell_cmd
 from git_listener.tui import MonitorState, MonitorUI, marquee_text
 
 
@@ -369,6 +369,18 @@ class GitListenerTests(unittest.TestCase):
         panel, box_size = ui._build_command_picker()
         self.assertGreater(box_size, 6)
         self.assertIsNotNone(panel)
+
+    def test_powershell_cmd_detection_and_execution(self) -> None:
+        self.assertTrue(_is_powershell_cmd('Invoke-RestMethod -Uri "http://192.168.137.1:8000/health"'))
+        self.assertFalse(_is_powershell_cmd("python main.py ingest"))
+        if sys.platform == "win32":
+            proc = ManagedProcess('Write-Output "ps-ok"', self.consumer)
+            deadline = time.monotonic() + 10.0
+            while proc.is_running() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            out = "\n".join(proc.drain_output())
+            self.assertEqual(proc.exit_code(), 0)
+            self.assertIn("ps-ok", out)
 
 
 if __name__ == "__main__":
