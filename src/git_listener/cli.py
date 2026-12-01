@@ -32,7 +32,6 @@ from git_listener.git_ops import (
     commit_and_push_file,
     find_repo_root,
     get_commit_summary,
-    get_commit_trailer,
     get_local_sha,
     get_remote_sha,
     get_tracking_info,
@@ -400,7 +399,7 @@ def _run_monitor(
                                 else:
                                     _submit_pull()
                             elif was_manual:
-                                ui.add_event("↻ Up to date — running command...", style="cyan")
+                                ui.add_event("↻ Up to date — running selected command...", style="cyan")
                                 if active_proc is not None and active_proc.is_running():
                                     ui.add_event(
                                         f"Stopping active task (PID {active_proc.pid}) for re-run...",
@@ -409,19 +408,9 @@ def _run_monitor(
                                     ui.refresh()
                                     _stop_active_proc(ui, active_proc)
                                     active_proc = None
-                                trailer_cmd = get_commit_trailer(
-                                    tracking.repo_root, "Run-Cmd", state.local_sha
+                                active_proc = _start_command(
+                                    ui, config.active_steps(), cmd_cwd, display_name=config.command
                                 )
-                                if trailer_cmd:
-                                    ui.add_event(
-                                        f"★ Commit trailer Run-Cmd: {trailer_cmd}",
-                                        style="bold magenta",
-                                    )
-                                    active_proc = _start_command(ui, trailer_cmd, cmd_cwd)
-                                else:
-                                    active_proc = _start_command(
-                                        ui, config.active_steps(), cmd_cwd, display_name=config.command
-                                    )
                                 next_check_at = time.monotonic() + config.interval
                             else:
                                 state.phase = "running" if active_proc is not None else "listening"
