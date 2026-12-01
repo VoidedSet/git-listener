@@ -11,6 +11,7 @@ import unittest
 
 from git_listener.cli import main as cli_main
 from git_listener.config import (
+    CommandEntry,
     ListenerConfig,
     PROMPTS_FILE_NAME,
     ensure_prompts_file,
@@ -309,6 +310,65 @@ class GitListenerTests(unittest.TestCase):
         high_cells = ui._meter_column(95.0, height=3)
         self.assertEqual(len(low_cells), 3)
         self.assertEqual(high_cells[0][1], "red")
+
+    def test_procedures_config_execution_and_tui_subtree(self) -> None:
+        cfg = ListenerConfig(
+            commands=[
+                "echo single",
+                {"name": "Build & Run", "steps": [
+                    f'"{sys.executable}" -c "open(\'step1.txt\', \'w\').write(\'1\')"',
+                    f'"{sys.executable}" -c "open(\'step2.txt\', \'w\').write(open(\'step1.txt\').read() + \'2\')"',
+                ]},
+                {"Quick": ["echo a", "echo b"]},
+            ],
+            active_command_index=1,
+            cwd=".",
+        )
+        self.assertEqual(cfg.command, "Build & Run")
+        self.assertTrue(cfg.entries[1].is_procedure)
+        self.assertEqual(len(cfg.active_steps()), 2)
+
+        save_config(self.consumer, cfg)
+        loaded, _ = load_config(self.consumer)
+        assert loaded is not None
+        self.assertEqual(loaded.command, "Build & Run")
+        self.assertEqual(len(loaded.entries), 3)
+        self.assertEqual(loaded.entries[2].name, "Quick")
+
+        # Execute the 2-step procedure sequentially
+        proc = ManagedProcess(loaded.active_steps(), self.consumer)
+        deadline = time.monotonic() + 10.0
+        while proc.is_running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(proc.exit_code(), 0)
+        self.assertEqual((self.consumer / "step2.txt").read_text(encoding="utf-8"), "12")
+
+        # Verify AGENTS.md includes procedure steps
+        prompts_path, created = ensure_prompts_file(self.consumer, loaded.entries)
+        self.assertTrue(created)
+        md = prompts_path.read_text(encoding="utf-8")
+        self.assertIn("Procedure: Build & Run", md)
+        self.assertIn("Step 1:", md)
+
+        # Verify TUI command picker renders expanded subtree
+        state = MonitorState(
+            repo_name="demo",
+            repo_root=self.consumer,
+            remote="origin",
+            branch="main",
+            local_sha="a" * 40,
+            remote_sha="a" * 40,
+            command=loaded.command,
+            cwd=self.consumer,
+            interval=15,
+            available_commands=loaded.entries,
+            selected_cmd_idx=1,
+            expanded_cmd_indices={1},
+        )
+        ui = MonitorUI(state)
+        panel, box_size = ui._build_command_picker()
+        self.assertGreater(box_size, 6)
+        self.assertIsNotNone(panel)
 
 
 if __name__ == "__main__":

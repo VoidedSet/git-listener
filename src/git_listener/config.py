@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
+from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
@@ -16,28 +17,76 @@ GIT_DIR_CONFIG_REL = Path(".git") / "git-listener.toml"
 PROMPTS_FILE_NAME = "AGENTS.md"
 
 
+@dataclass(frozen=True, slots=True)
+class CommandEntry:
+    """A single command or a named multi-step procedure."""
+
+    name: str
+    steps: tuple[str, ...]
+    is_procedure: bool = False
+
+
+def parse_command_entry(raw: Any, proc_index: int = 1) -> CommandEntry | None:
+    """Parse a string command, bare step list, or `{name, steps}` / `{name = [...]}` dict."""
+    if isinstance(raw, CommandEntry):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        return CommandEntry(name=text, steps=(text,), is_procedure=False) if text else None
+    if isinstance(raw, list):
+        steps = tuple(str(s).strip() for s in raw if str(s).strip())
+        return CommandEntry(name=f"Procedure {proc_index}", steps=steps, is_procedure=True) if steps else None
+    if isinstance(raw, dict):
+        if "steps" in raw and isinstance(raw["steps"], list):
+            steps = tuple(str(s).strip() for s in raw["steps"] if str(s).strip())
+            name = str(raw.get("name", f"Procedure {proc_index}")).strip() or f"Procedure {proc_index}"
+            return CommandEntry(name=name, steps=steps, is_procedure=True) if steps else None
+        if len(raw) == 1:
+            key, val = next(iter(raw.items()))
+            if isinstance(val, list):
+                steps = tuple(str(s).strip() for s in val if str(s).strip())
+                return CommandEntry(name=str(key).strip() or f"Procedure {proc_index}", steps=steps, is_procedure=True) if steps else None
+    return None
+
+
 @dataclass(slots=True)
 class ListenerConfig:
     """Configuration for a repository's git-listener instance."""
 
     command: str = ""
-    commands: list[str] = field(default_factory=list)
+    commands: list[Any] = field(default_factory=list)
     active_command_index: int = 0
     cwd: str = "."
     interval: int = 15
     remote: str | None = None
     branch: str | None = None
     auto_restart: bool = False
+    entries: list[CommandEntry] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        if not self.commands and self.command:
-            self.commands = [self.command]
-        elif self.commands:
-            if 0 <= self.active_command_index < len(self.commands):
-                self.command = self.commands[self.active_command_index]
-            else:
+        parsed: list[CommandEntry] = []
+        proc_counter = 1
+        for raw in self.commands:
+            entry = parse_command_entry(raw, proc_index=proc_counter)
+            if entry is not None:
+                parsed.append(entry)
+                if entry.is_procedure:
+                    proc_counter += 1
+
+        if not parsed and self.command:
+            parsed.append(CommandEntry(name=self.command, steps=(self.command,), is_procedure=False))
+
+        self.entries = parsed
+        if self.entries:
+            if not (0 <= self.active_command_index < len(self.entries)):
                 self.active_command_index = 0
-                self.command = self.commands[0]
+            self.command = self.entries[self.active_command_index].name
+
+    def active_steps(self) -> list[str]:
+        """Return the ordered shell commands for the active command or procedure."""
+        if self.entries and 0 <= self.active_command_index < len(self.entries):
+            return list(self.entries[self.active_command_index].steps)
+        return [self.command] if self.command else []
 
 
 def resolve_cwd(repo_root: Path, cwd_value: str) -> Path:
@@ -75,7 +124,7 @@ def load_config(repo_root: Path) -> tuple[ListenerConfig | None, Path | None]:
 
     interval = int(data.get("interval", 15))
     raw_cmds = data.get("commands", [])
-    commands = [str(c) for c in raw_cmds if str(c).strip()] if isinstance(raw_cmds, list) else []
+    commands = raw_cmds if isinstance(raw_cmds, list) else []
     active_idx = int(data.get("active_command_index", 0))
     config = ListenerConfig(
         command=str(data.get("command", "")),
@@ -99,7 +148,11 @@ def save_config(
     target = path or (repo_root / GIT_DIR_CONFIG_REL)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    cmds = config.commands or ([config.command] if config.command else [])
+    entries = config.entries or (
+        [CommandEntry(name=config.command, steps=(config.command,), is_procedure=False)]
+        if config.command
+        else []
+    )
     lines = [
         "# git-listener configuration",
         f'command = "{_toml_escape(config.command)}"',
@@ -108,10 +161,14 @@ def save_config(
         f"interval = {max(2, int(config.interval))}",
         f"auto_restart = {'true' if config.auto_restart else 'false'}",
     ]
-    if cmds:
+    if entries:
         lines.append("commands = [")
-        for c in cmds:
-            lines.append(f'  "{_toml_escape(c)}",')
+        for entry in entries:
+            if entry.is_procedure:
+                steps_toml = ", ".join(f'"{_toml_escape(s)}"' for s in entry.steps)
+                lines.append(f'  {{ name = "{_toml_escape(entry.name)}", steps = [{steps_toml}] }},')
+            else:
+                lines.append(f'  "{_toml_escape(entry.name)}",')
         lines.append("]")
     if config.remote:
         lines.append(f'remote = "{_toml_escape(config.remote)}"')
@@ -122,14 +179,32 @@ def save_config(
     return target
 
 
-def build_prompts_markdown(repo_name: str, commands: list[str], cwd: str = ".") -> str:
-    """Generate an `AGENTS.md` guide with `Run-Cmd:` commit trailer instructions."""
-    cmd_bullets = (
-        "\n".join(f"{i}. `{c}`" for i, c in enumerate(commands, start=1))
-        if commands
-        else "1. `(add your build/run commands here)`"
-    )
-    example_cmd = commands[0] if commands else "python main.py"
+def build_prompts_markdown(
+    repo_name: str,
+    commands: list[Any],
+    cwd: str = ".",
+) -> str:
+    """Generate an `AGENTS.md` guide with `Run-Cmd:` commit trailer & procedure instructions."""
+    parsed = [
+        e
+        for idx, raw in enumerate(commands, start=1)
+        if (e := parse_command_entry(raw, proc_index=idx)) is not None
+    ]
+    if parsed:
+        bullet_lines: list[str] = []
+        for idx, entry in enumerate(parsed, start=1):
+            if entry.is_procedure:
+                bullet_lines.append(f"{idx}. **Procedure: {entry.name}**")
+                for step_i, step in enumerate(entry.steps, start=1):
+                    bullet_lines.append(f"   - Step {step_i}: `{step}`")
+            else:
+                bullet_lines.append(f"{idx}. `{entry.name}`")
+        cmd_bullets = "\n".join(bullet_lines)
+        example_cmd = parsed[0].steps[0]
+    else:
+        cmd_bullets = "1. `(add your build/run commands or procedures here)`"
+        example_cmd = "python main.py"
+
     return f"""# AGENTS.md — `{repo_name}`
 
 This repository is monitored by **git-listener** (working directory: `{cwd}`).
@@ -146,9 +221,9 @@ feat: update server config
 Run-Cmd: {example_cmd}
 ```
 
-If no `Run-Cmd:` trailer is present, `git-listener` falls back to its currently toggled command.
+If no `Run-Cmd:` trailer is present, `git-listener` falls back to its currently toggled command or multi-step procedure.
 
-## Available Run & Build Commands
+## Available Run Commands & Procedures
 
 {cmd_bullets}
 
@@ -157,15 +232,17 @@ If no `Run-Cmd:` trailer is present, `git-listener` falls back to its currently 
 ## Prompts for AI Coding Assistants
 
 - **Verify & Commit with `Run-Cmd:`**:
-  > Check the files I modified in `{repo_name}`, pick the most appropriate command from `AGENTS.md` (or construct the exact command needed), run it in `{cwd}` to verify, and include `Run-Cmd: <command>` as a git trailer at the bottom of the commit message.
-- **Register a New Command**:
-  > Add the new command `<command>` to the "Available Run & Build Commands" list in `AGENTS.md` so future commits and `git-listener` users can use it.
+  > Check the files I modified in `{repo_name}`, pick the most appropriate command (or run all steps of a matching procedure) from `AGENTS.md`, verify it passes in `{cwd}`, and include `Run-Cmd: <command>` as a git trailer at the bottom of the commit message.
+- **Run or Add a Multi-Step Procedure**:
+  > I need a multi-step procedure `<procedure name>` that runs `<step 1>`, `<step 2>`, ... in order. Add `{{ name = "<procedure name>", steps = ["<step 1>", "<step 2>"] }}` to `commands` in `.git-listener.toml` and document it in `AGENTS.md`.
+- **Register a New Single Command**:
+  > Add the new command `<command>` to the "Available Run Commands & Procedures" list in `AGENTS.md` so future commits and `git-listener` users can use it.
 """
 
 
 def ensure_prompts_file(
     repo_root: Path,
-    commands: list[str],
+    commands: list[Any],
     cwd: str = ".",
 ) -> tuple[Path, bool]:
     """Create `AGENTS.md` once if missing; returns `(path, created)`."""

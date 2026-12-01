@@ -17,6 +17,8 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from git_listener.config import CommandEntry
+
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -133,8 +135,9 @@ class MonitorState:
     pending_remote_sha: str | None = None
     available_branches: list[str] = field(default_factory=list)
     selected_branch_idx: int = 0
-    available_commands: list[str] = field(default_factory=list)
+    available_commands: list[CommandEntry] = field(default_factory=list)
     selected_cmd_idx: int = 0
+    expanded_cmd_indices: set[int] = field(default_factory=set)
     cpu_percent: float = 0.0
     ram_percent: float = 0.0
     log_scroll_offset: int = 0
@@ -360,6 +363,70 @@ class MonitorUI:
             padding=(0, 1),
         )
 
+    def _build_command_picker(self) -> tuple[Panel, int]:
+        s = self.state
+        entries = s.available_commands
+        lines: list[Text] = []
+        if not entries:
+            lines.append(
+                Text("No commands configured. Run `git-listener init` to add commands.", style="yellow")
+            )
+        else:
+            max_rows = 6
+            total = len(entries)
+            start = max(0, min(s.selected_cmd_idx - max_rows // 2, total - max_rows))
+            end = min(total, start + max_rows)
+            for idx in range(start, end):
+                entry = entries[idx]
+                is_selected = idx == s.selected_cmd_idx
+                is_current = entry.name == s.command
+                is_expanded = idx in s.expanded_cmd_indices
+
+                row = Text()
+                row.append(" ▶ " if is_selected else "   ", style="bold cyan")
+                if entry.is_procedure:
+                    arrow = "▾ " if is_expanded else "▸ "
+                    row.append(arrow, style="bold magenta")
+                    row.append(
+                        f"{entry.name} ({len(entry.steps)} steps)",
+                        style="bold white on blue" if is_selected else "bold white",
+                    )
+                else:
+                    row.append("  ", style="dim")
+                    row.append(
+                        entry.name,
+                        style="bold white on blue" if is_selected else "white",
+                    )
+                if is_current:
+                    row.append("  (active)", style="dim green")
+                lines.append(row)
+
+                if entry.is_procedure and is_expanded:
+                    for step_i, step in enumerate(entry.steps, start=1):
+                        branch_char = "└─" if step_i == len(entry.steps) else "├─"
+                        sub = Text()
+                        sub.append(f"      {branch_char} ", style="magenta")
+                        sub.append(f"{step_i}. ", style="dim cyan")
+                        sub.append(step, style="dim white")
+                        lines.append(sub)
+
+        hint = Text()
+        hint.append("\n[↑/↓ or w/s]", style="bold cyan")
+        hint.append(" Navigate   ", style="dim")
+        hint.append("[Enter]", style="bold green")
+        hint.append(" Expand / Activate   ", style="dim")
+        hint.append("[Esc]", style="bold red")
+        hint.append(" Cancel", style="dim")
+        lines.append(hint)
+        box_size = min(16, max(5, len(lines) + 3))
+        panel = Panel(
+            Group(*lines),
+            border_style="bold green",
+            title="[bold green]Switch Active Command / Procedure[/bold green]",
+            padding=(0, 1),
+        )
+        return panel, box_size
+
     def _build_logs_panel(self) -> Panel:
         reserved = (
             13
@@ -431,16 +498,7 @@ class MonitorUI:
                 Layout(self._build_footer(), name="footer", size=1),
             )
         elif self.state.phase == "cmd_select":
-            box_size = min(10, max(5, len(self.state.available_commands) + 4))
-            picker = self._build_picker_panel(
-                title="[bold green]Switch Active Command[/bold green]",
-                items=self.state.available_commands,
-                selected_idx=self.state.selected_cmd_idx,
-                current_item=self.state.command,
-                confirm_label="Activate Command",
-                empty_msg="No commands configured. Run `git-listener init` to add commands.",
-                border_style="bold green",
-            )
+            picker, box_size = self._build_command_picker()
             layout.split_column(
                 Layout(self._build_header(), name="header", size=6),
                 Layout(picker, name="commands", size=box_size),

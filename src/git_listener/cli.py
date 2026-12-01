@@ -16,6 +16,7 @@ from rich.table import Table
 
 from git_listener import __version__
 from git_listener.config import (
+    CommandEntry,
     ListenerConfig,
     PROMPTS_FILE_NAME,
     ensure_prompts_file,
@@ -88,9 +89,15 @@ def _resolve_config(
 
     if args.cmd is not None:
         config.command = args.cmd
-        if args.cmd not in config.commands:
+        names = [e.name for e in config.entries]
+        if args.cmd not in names:
+            config.entries.append(
+                CommandEntry(name=args.cmd, steps=(args.cmd,), is_procedure=False)
+            )
             config.commands.append(args.cmd)
-        config.active_command_index = config.commands.index(args.cmd)
+            config.active_command_index = len(config.entries) - 1
+        else:
+            config.active_command_index = names.index(args.cmd)
     if args.cwd is not None:
         config.cwd = args.cwd
     if args.interval is not None:
@@ -219,18 +226,27 @@ def _stop_active_proc(ui: MonitorUI, active_proc: ManagedProcess | None) -> None
 
 def _start_command(
     ui: MonitorUI,
-    effective_cmd: str,
+    effective_cmd: str | list[str],
     cmd_cwd: Path,
+    display_name: str | None = None,
 ) -> ManagedProcess | None:
-    """Spawn `effective_cmd` in `cmd_cwd` and update TUI state."""
-    ui.state.command = effective_cmd
-    if not effective_cmd:
+    """Spawn `effective_cmd` (single command or procedure steps) in `cmd_cwd`."""
+    steps = [effective_cmd] if isinstance(effective_cmd, str) else [s for s in effective_cmd if s]
+    label = display_name or (steps[0] if len(steps) == 1 else f"Procedure ({len(steps)} steps)")
+    ui.state.command = label
+    if not steps:
         ui.state.phase = "listening"
         return None
 
-    ui.add_event(f"▶ Running: {effective_cmd}  [in {cmd_cwd}]", style="bold cyan")
+    if len(steps) > 1:
+        ui.add_event(
+            f"▶ Running procedure: {label} ({len(steps)} steps)  [in {cmd_cwd}]",
+            style="bold cyan",
+        )
+    else:
+        ui.add_event(f"▶ Running: {steps[0]}  [in {cmd_cwd}]", style="bold cyan")
     try:
-        proc = ManagedProcess(effective_cmd, cmd_cwd)
+        proc = ManagedProcess(steps, cmd_cwd)
         ui.state.active_pid = proc.pid
         ui.state.phase = "running"
         ui.state.status_detail = f"Running PID {proc.pid}"
@@ -261,10 +277,10 @@ def _apply_pull_and_start(
     ui.state.last_commit_summary = pull_res.commit_summary
     ui.add_event(f"✓ Pull successful ({pull_res.commit_summary})", style="bold green")
 
-    effective_cmd = pull_res.run_cmd or config.command
     if pull_res.run_cmd:
         ui.add_event(f"★ Commit trailer Run-Cmd: {pull_res.run_cmd}", style="bold magenta")
-    return _start_command(ui, effective_cmd, cmd_cwd)
+        return _start_command(ui, pull_res.run_cmd, cmd_cwd)
+    return _start_command(ui, config.active_steps(), cmd_cwd, display_name=config.command)
 
 
 def _run_monitor(
@@ -396,13 +412,16 @@ def _run_monitor(
                                 trailer_cmd = get_commit_trailer(
                                     tracking.repo_root, "Run-Cmd", state.local_sha
                                 )
-                                effective_cmd = trailer_cmd or config.command
                                 if trailer_cmd:
                                     ui.add_event(
                                         f"★ Commit trailer Run-Cmd: {trailer_cmd}",
                                         style="bold magenta",
                                     )
-                                active_proc = _start_command(ui, effective_cmd, cmd_cwd)
+                                    active_proc = _start_command(ui, trailer_cmd, cmd_cwd)
+                                else:
+                                    active_proc = _start_command(
+                                        ui, config.active_steps(), cmd_cwd, display_name=config.command
+                                    )
                                 next_check_at = time.monotonic() + config.interval
                             else:
                                 state.phase = "running" if active_proc is not None else "listening"
@@ -479,13 +498,15 @@ def _run_monitor(
                     and pending_op is None
                     and state.phase not in ("approval", "branch_select", "cmd_select")
                 ):
-                    cmds = config.commands or ([config.command] if config.command else [])
-                    state.available_commands = cmds
+                    entries = list(config.entries)
+                    state.available_commands = entries
                     state.selected_cmd_idx = (
-                        cmds.index(config.command) if config.command in cmds else 0
+                        config.active_command_index
+                        if 0 <= config.active_command_index < len(entries)
+                        else 0
                     )
                     state.phase = "cmd_select"
-                    state.status_detail = "Select active command"
+                    state.status_detail = "Select active command or procedure"
                 elif (
                     key == "b"
                     and pending_op is None
@@ -535,7 +556,7 @@ def _run_monitor(
                                 ),
                             )
 
-                # 2c. Handle command selection modal
+                # 2c. Handle command / procedure selection modal
                 elif state.phase == "cmd_select":
                     total_c = len(state.available_commands)
                     if key in ("up", "w") and total_c > 0:
@@ -545,15 +566,25 @@ def _run_monitor(
                     elif key in ("esc", "m"):
                         state.phase = "running" if active_proc else "listening"
                     elif key in ("\r", "\n") and total_c > 0:
-                        chosen_cmd = state.available_commands[state.selected_cmd_idx]
-                        config.active_command_index = state.selected_cmd_idx
-                        config.command = chosen_cmd
-                        state.command = chosen_cmd
-                        cfg_file = find_config_path(tracking.repo_root)
-                        if cfg_file is not None:
-                            save_config(tracking.repo_root, config, path=cfg_file)
-                        state.phase = "running" if active_proc else "listening"
-                        ui.add_event(f"✓ Active command set to: {chosen_cmd}", style="bold green")
+                        chosen_entry = state.available_commands[state.selected_cmd_idx]
+                        if (
+                            chosen_entry.is_procedure
+                            and state.selected_cmd_idx not in state.expanded_cmd_indices
+                        ):
+                            state.expanded_cmd_indices.add(state.selected_cmd_idx)
+                        else:
+                            config.active_command_index = state.selected_cmd_idx
+                            config.command = chosen_entry.name
+                            state.command = chosen_entry.name
+                            cfg_file = find_config_path(tracking.repo_root)
+                            if cfg_file is not None:
+                                save_config(tracking.repo_root, config, path=cfg_file)
+                            state.phase = "running" if active_proc else "listening"
+                            kind = f"procedure ({len(chosen_entry.steps)} steps)" if chosen_entry.is_procedure else "command"
+                            ui.add_event(
+                                f"✓ Active {kind} set to: {chosen_entry.name}",
+                                style="bold green",
+                            )
 
                 # 3. Handle approval state if active process & new push detected
                 elif state.phase == "approval":

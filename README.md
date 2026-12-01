@@ -66,7 +66,7 @@ On the first run in a repository, `git-listener` walks you through a quick setup
 
 - `r` — Refresh remote (pull if behind) and run the active command immediately
 - `b` — Switch remote branch to pull from (`↑/↓` or `w/s` to navigate, `Enter` to switch, `Esc` to cancel)
-- `m` — Switch active command from your configured `commands` list (`↑/↓` or `w/s` + `Enter`)
+- `m` — Switch active command or procedure (`↑/↓` or `w/s`, `Enter` to expand a procedure subtree / `Enter` again to activate)
 - `↑` / `↓` / `PgUp` / `PgDn` / `End` — Scroll through log & command output history
 - `k` — Stop the currently running task
 - `c` — Clear the log panel
@@ -97,6 +97,10 @@ command = "python main.py"
 cwd = "."
 interval = 15
 auto_restart = false
+commands = [
+  "python main.py",
+  { name = "Full Build & Test", steps = ["npm install", "npm run build", "pytest -v"] },
+]
 # remote = "origin"
 # branch = "main"
 ```
